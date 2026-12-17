@@ -53,7 +53,6 @@ impl Crypto {
     ) -> Result<(), anyhow::Error> {
         let basic_constraints = openssl::x509::extension::BasicConstraints::new()
             .critical()
-            .pathlen(0)
             .build()?;
         cert_builder.append_extension(basic_constraints)?;
         let eku = openssl::x509::extension::ExtendedKeyUsage::new()
@@ -475,6 +474,17 @@ mod tests {
     }
 
     #[test]
+    fn device_cert_passes_strict_verification() {
+        let key = openssl::rsa::Rsa::generate(2048).unwrap();
+        let ca_cert = create_cert_from_scatch(&key);
+        let mut crypto = super::Crypto::new(&key.private_key_to_pem().unwrap(), &ca_cert).unwrap();
+        crypto.verify_flags |= openssl::x509::verify::X509VerifyFlags::X509_STRICT;
+
+        // verifies the new certificate with the flags of `crypto`
+        crypto.create_cert_and_key("TestDevice", 1).unwrap();
+    }
+
+    #[test]
     fn returns_valid_csr() {
         let key = openssl::rsa::Rsa::generate(4096).unwrap();
         let private_key_pem = key.private_key_to_pem().unwrap();
@@ -688,6 +698,7 @@ mod tests {
     fn uses_default_extensions_for_csr_without_extensions() {
         let text = cert_text(&sign_csr_with(vec![]));
         assert!(text.contains("CA:FALSE"), "{text}");
+        assert!(!text.contains("pathlen"), "{text}");
         assert!(text.contains("TLS Web Client Authentication"), "{text}");
         assert!(
             text.contains("Digital Signature, Non Repudiation, Key Encipherment"),
