@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.5] Q4 2026
+- return an error for a CSR with an unsupported extended key usage, e.g. a custom OID; it was left out of the certificate before
+
 ## [0.5.4] Q4 2026
 - return an error for a CSR with an invalid DNS name in the subject alternative name; only ASCII host names are accepted, also with `*` as the complete first label; a name whose last label has only digits, e.g. an IPv4 address, is invalid
 

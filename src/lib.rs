@@ -3,6 +3,7 @@ use byteorder::{BigEndian, ReadBytesExt};
 use log::debug;
 use std::io::Cursor;
 use std::sync::Once;
+use x509_parser::asn1_rs::Oid;
 use x509_parser::extensions::ParsedExtension;
 use x509_parser::prelude::FromDer;
 
@@ -24,6 +25,38 @@ fn is_valid_dns_name(name: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
+}
+
+/// `Oid::to_string` reads the first two numbers only from the first byte, which
+/// is wrong for `2.40` and above. An invalid OID or one with a number above 63
+/// bits is returned as hex bytes.
+fn oid_to_string(oid: &Oid) -> String {
+    // The last byte of each number has the top bit cleared.
+    let numbers: Option<Vec<u64>> = oid
+        .as_bytes()
+        .split_inclusive(|byte| byte & 0x80 == 0)
+        .map(|number| {
+            let valid = number.len() <= 9 && number[0] != 0x80 && number[number.len() - 1] < 0x80;
+            valid.then(|| {
+                number
+                    .iter()
+                    .fold(0, |value, byte| value << 7 | u64::from(byte & 0x7f))
+            })
+        })
+        .collect();
+    match numbers.as_deref() {
+        Some([first, rest @ ..]) => {
+            // The encoding joins the first two numbers: 40 * a + b, with a <= 2.
+            let a = (first / 40).min(2);
+            [a, first - 40 * a]
+                .iter()
+                .chain(rest)
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(".")
+        }
+        _ => format!("{:02x?}", oid.as_bytes()),
+    }
 }
 
 #[derive(Clone)]
@@ -229,12 +262,20 @@ impl Crypto {
                                 "CSR requests a forbidden extended key usage (OCSPSigning or anyExtendedKeyUsage)"
                             );
                             anyhow::ensure!(
+                                eku.other.is_empty(),
+                                "CSR requests an unsupported extended key usage: {}",
+                                eku.other
+                                    .iter()
+                                    .map(oid_to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            );
+                            anyhow::ensure!(
                                 eku.client_auth
                                     || eku.code_signing
                                     || eku.email_protection
                                     || eku.server_auth
-                                    || eku.time_stamping
-                                    || !eku.other.is_empty(),
+                                    || eku.time_stamping,
                                 "CSR has an empty extended key usage extension"
                             );
                             let mut out = &mut openssl::x509::extension::ExtendedKeyUsage::new();
@@ -780,6 +821,49 @@ mod tests {
                 "{usage}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_unsupported_extended_key_usage() {
+        use openssl::x509::extension::ExtendedKeyUsage;
+
+        let mixed = ExtendedKeyUsage::new()
+            .client_auth()
+            .other("1.2.3.4")
+            .other("1.2.3.5")
+            .build();
+        let custom_only = ExtendedKeyUsage::new().other("2.999.1").build();
+        for (eku, oids) in [(mixed, "1.2.3.4, 1.2.3.5"), (custom_only, "2.999.1")] {
+            assert_rejected(
+                eku.unwrap(),
+                &format!("unsupported extended key usage: {oids}"),
+            );
+        }
+    }
+
+    #[test]
+    fn converts_oid_to_string() {
+        let oids: [(&[u8], &str); 8] = [
+            (b"\x2b\x06\x01", "1.3.6.1"),
+            (b"\x78", "2.40"),
+            (b"\x88\x37\x01", "2.999.1"),
+            (
+                b"\x2a\xff\xff\xff\xff\xff\xff\xff\xff\x7f",
+                "1.2.9223372036854775807",
+            ),
+            // too large number
+            (
+                b"\x2a\x81\x80\x80\x80\x80\x80\x80\x80\x80\x00",
+                "[2a, 81, 80, 80, 80, 80, 80, 80, 80, 80, 00]",
+            ),
+            // last number without an end
+            (b"\x2a\x03\x82", "[2a, 03, 82]"),
+            // number with a leading zero
+            (b"\x2a\x80\x02", "[2a, 80, 02]"),
+            (b"", "[]"),
+        ];
+        let texts = oids.map(|(der, _)| super::oid_to_string(&super::Oid::new(der.into())));
+        assert_eq!(texts, oids.map(|(_, text)| text));
     }
 
     #[test]
