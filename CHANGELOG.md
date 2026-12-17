@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.5.4] Q4 2026
-- return an error for a CSR with an invalid DNS name in the subject alternative name; only ASCII host names are accepted, also with `*` as the complete first label
+- return an error for a CSR with an invalid DNS name in the subject alternative name; only ASCII host names are accepted, also with `*` as the complete first label; a name whose last label has only digits, e.g. an IPv4 address, is invalid
 
 ## [0.5.3] Q4 2026
 - `Crypto::create_cert`: use a random serial number; every certificate had the serial number 1 before

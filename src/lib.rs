@@ -9,9 +9,13 @@ use x509_parser::prelude::FromDer;
 static OPENSSL_INIT_ONCE: Once = Once::new();
 
 /// Accepts an ASCII host name, also with `*` as the complete first label.
+/// The last label must not have only digits: an IPv4 address belongs in an
+/// iPAddress entry.
 fn is_valid_dns_name(name: &str) -> bool {
     let host = name.strip_prefix("*.").unwrap_or(name);
+    let last_label = host.rsplit('.').next().unwrap_or(host);
     name.len() <= 253
+        && !last_label.bytes().all(|byte| byte.is_ascii_digit())
         && host.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
@@ -705,6 +709,9 @@ mod tests {
             "a*.de",
             "a.*.de",
             "*.*.de",
+            "192.168.0.1",
+            "123",
+            "*.1",
             &long_label,
             &long_name,
         ] {
@@ -724,6 +731,8 @@ mod tests {
             "localhost",
             "Sub-1.Example.de",
             "1a.xn--4ca.de",
+            "1.example.com",
+            "example.1a",
             "*.example.de",
             &long_label,
             &long_name,
