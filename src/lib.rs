@@ -3,9 +3,12 @@ use byteorder::{BigEndian, ReadBytesExt};
 use log::debug;
 use std::io::Cursor;
 use std::sync::Once;
-use x509_parser::asn1_rs::Oid;
+use x509_parser::asn1_rs::{oid, Any, DerParser, Error, Oid, Sequence, SequenceIterator, Set};
 use x509_parser::extensions::ParsedExtension;
+use x509_parser::oid_registry::OID_PKCS9_EXTENSION_REQUEST;
 use x509_parser::prelude::FromDer;
+
+const OID_MS_EXTENSION_REQUEST: Oid = oid!(1.3.6 .1 .4 .1 .311 .2 .1 .14);
 
 static OPENSSL_INIT_ONCE: Once = Once::new();
 
@@ -57,6 +60,27 @@ fn oid_to_string(oid: &Oid) -> String {
         }
         _ => format!("{:02x?}", oid.as_bytes()),
     }
+}
+
+/// Returns the number of values of each extension request attribute. OpenSSL
+/// reads both OIDs, but returns the extensions of only one value.
+fn extension_request_values(csr: &[u8]) -> Result<Vec<usize>> {
+    let (_, csr) = Sequence::from_der(csr)?;
+    let (_, info) = Sequence::from_der(&csr.content)?;
+    // version, subject, public key, attributes
+    let fields = info.der_sequence_of::<Any, Error>()?;
+    let attributes = fields.get(3).map_or(&[][..], |field| field.data);
+
+    let mut requests = vec![];
+    for attribute in SequenceIterator::<Sequence, DerParser>::new(attributes) {
+        let attribute = attribute?;
+        let (values, oid) = Oid::from_der(&attribute.content)?;
+        if oid == OID_PKCS9_EXTENSION_REQUEST || oid == OID_MS_EXTENSION_REQUEST {
+            let (_, values) = Set::from_der(values)?;
+            requests.push(values.der_set_of::<Any, Error>()?.len());
+        }
+    }
+    Ok(requests)
 }
 
 fn default_basic_constraints() -> Result<openssl::x509::X509Extension, openssl::error::ErrorStack> {
@@ -134,6 +158,9 @@ impl Crypto {
     /// Copies the supported extensions of a CSR. If it does not request a CA
     /// certificate, missing basic constraints get the default, and so do key
     /// usage and extended key usage if the CSR has neither of them.
+    ///
+    /// The caller must reject a CSR with more than one extension request:
+    /// `X509Req::extensions` returns the extensions of only one.
     pub fn copy_extensions(
         &self,
         extensions: &openssl::stack::Stack<openssl::x509::X509Extension>,
@@ -407,6 +434,16 @@ impl Crypto {
 
         match csr {
             Some(csr) => {
+                let requests =
+                    extension_request_values(&csr.to_der()?).context("CSR is not valid DER")?;
+                anyhow::ensure!(
+                    !requests.contains(&0),
+                    "CSR has an extension request without a value"
+                );
+                anyhow::ensure!(
+                    requests.iter().sum::<usize>() <= 1,
+                    "CSR has more than one extension request"
+                );
                 let extensions = csr
                     .extensions()
                     .context("CSR has extensions that cannot be parsed")?;
@@ -715,8 +752,10 @@ mod tests {
         csr_builder
             .sign(&key, openssl::hash::MessageDigest::sha256())
             .unwrap();
-        let csr = csr_builder.build();
+        try_sign_csr(csr_builder.build())
+    }
 
+    fn try_sign_csr(csr: openssl::x509::X509Req) -> anyhow::Result<openssl::x509::X509> {
         test_ca().create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1)
     }
 
@@ -1089,6 +1128,129 @@ mod tests {
                 Err(err) => assert!(err.to_string().contains("keyCertSign"), "{err:#}"),
             }
         }
+    }
+
+    #[test]
+    fn accepts_only_one_extension_request() {
+        const EXT_REQ: &str = "1.2.840.113549.1.9.14";
+        const MS_EXT_REQ: &str = "1.3.6.1.4.1.311.2.1.14";
+        const MORE_THAN_ONE: &str = "more than one extension request";
+
+        let usage = extension("keyUsage", b"\x03\x02\x07\x80").to_der().unwrap();
+        let list = der(0x30, &[&usage]);
+        let other = critical_extension("nameConstraints", b"\x30\x00");
+        let other = der(0x30, &[&other.to_der().unwrap()]);
+        let empty = der(0x30, &[]);
+        let indefinite_length = [b"\x30\x80", &usage[..], b"\x00\x00"].concat();
+        let utf8_password = attribute("1.2.840.113549.1.9.7", &[b"\x0c\x02pw"]);
+        let ia5_password = attribute("1.2.840.113549.1.9.7", &[b"\x16\x02pw"]);
+        let request = attribute(EXT_REQ, &[&list]);
+        let ms_request = attribute(MS_EXT_REQ, &[&list]);
+
+        for attributes in [
+            vec![&request],
+            vec![&ms_request],
+            vec![&utf8_password, &request],
+            vec![&request, &utf8_password],
+            vec![&ia5_password, &request],
+        ] {
+            let cert = try_sign_csr(csr_with_attributes(&attributes)).unwrap();
+            let key_usage = extension_values(&cert, "Key Usage");
+            assert_eq!(key_usage, ["Digital Signature"], "{attributes:02x?}");
+        }
+
+        for csr in [
+            encode_csr(b"\x30\x00", b""),
+            csr_with_attributes(&[&utf8_password]),
+            csr_with_attributes(&[&attribute(EXT_REQ, &[&empty])]),
+        ] {
+            let cert = try_sign_csr(csr).unwrap();
+            let usage = extension_values(&cert, "Extended Key Usage");
+            assert_eq!(usage, ["critical TLS Web Client Authentication"]);
+        }
+
+        for (attributes, expected) in [
+            (
+                vec![&request, &attribute(EXT_REQ, &[&other])],
+                MORE_THAN_ONE,
+            ),
+            (vec![&attribute(EXT_REQ, &[&list, &other])], MORE_THAN_ONE),
+            (
+                vec![&attribute(MS_EXT_REQ, &[&list, &other])],
+                MORE_THAN_ONE,
+            ),
+            (
+                vec![&request, &attribute(MS_EXT_REQ, &[&other])],
+                MORE_THAN_ONE,
+            ),
+            (
+                vec![&attribute(MS_EXT_REQ, &[&other]), &request],
+                MORE_THAN_ONE,
+            ),
+            (
+                vec![&request, &utf8_password, &attribute(EXT_REQ, &[&other])],
+                MORE_THAN_ONE,
+            ),
+            (
+                vec![
+                    &attribute(EXT_REQ, &[&empty]),
+                    &attribute(EXT_REQ, &[&other]),
+                ],
+                MORE_THAN_ONE,
+            ),
+            (
+                vec![&attribute(EXT_REQ, &[]), &request],
+                "extension request without a value",
+            ),
+            (
+                vec![&attribute(EXT_REQ, &[&indefinite_length, &other])],
+                "not valid DER",
+            ),
+        ] {
+            match try_sign_csr(csr_with_attributes(&attributes)) {
+                Ok(cert) => panic!("no error '{expected}', got: {}", cert_text(&cert)),
+                Err(err) => assert!(err.to_string().contains(expected), "{expected}: {err:#}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_csr_with_indefinite_length() {
+        let err = try_sign_csr(encode_csr(b"\x30\x80\x00\x00", b"\xa0\x00")).unwrap_err();
+        assert_eq!(err.to_string(), "CSR is not valid DER");
+    }
+
+    fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+        let content = parts.concat();
+        let [high, low] = u16::try_from(content.len()).unwrap().to_be_bytes();
+        let header = match content.len() {
+            0..=0x7f => vec![tag, low],
+            0x80..=0xff => vec![tag, 0x81, low],
+            _ => vec![tag, 0x82, high, low],
+        };
+        [header, content].concat()
+    }
+
+    fn attribute(oid: &str, values: &[&[u8]]) -> Vec<u8> {
+        let oid = openssl::asn1::Asn1Object::from_str(oid).unwrap();
+        der(0x30, &[&der(0x06, &[oid.as_slice()]), &der(0x31, values)])
+    }
+
+    fn csr_with_attributes(attributes: &[&Vec<u8>]) -> openssl::x509::X509Req {
+        let attributes: Vec<&[u8]> = attributes.iter().map(|attr| attr.as_slice()).collect();
+        encode_csr(b"\x30\x00", &der(0xa0, &attributes))
+    }
+
+    /// `X509ReqBuilder` cannot add a second extension request attribute, so the
+    /// CSR is encoded here. Its signature is not valid.
+    fn encode_csr(subject: &[u8], attributes: &[u8]) -> openssl::x509::X509Req {
+        let key = openssl::rsa::Rsa::generate(2048).unwrap();
+        let version = b"\x02\x01\x00";
+        let public_key = key.public_key_to_der().unwrap();
+        let info = der(0x30, &[version, subject, &public_key, attributes]);
+        let sha256_with_rsa = b"\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00";
+        let csr = der(0x30, &[&info, sha256_with_rsa, b"\x03\x02\x00\x00"]);
+        openssl::x509::X509Req::from_der(&csr).unwrap()
     }
 
     #[test]
