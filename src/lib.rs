@@ -28,20 +28,32 @@ fn is_valid_dns_name(name: &str) -> bool {
 }
 
 /// `Oid::to_string` reads the first two numbers only from the first byte, which
-/// is wrong for `2.40` and above. An OID with a number that is too large for
-/// `Oid::iter` is returned as hex bytes.
+/// is wrong for `2.40` and above. An invalid OID or one with a number above 63
+/// bits is returned as hex bytes.
 fn oid_to_string(oid: &Oid) -> String {
-    let numbers = Oid::new_relative(oid.as_bytes().into())
-        .iter()
-        .map(|numbers| numbers.collect::<Vec<_>>());
+    // The last byte of each number has the top bit cleared.
+    let numbers: Option<Vec<u64>> = oid
+        .as_bytes()
+        .split_inclusive(|byte| byte & 0x80 == 0)
+        .map(|number| {
+            let valid = number.len() <= 9 && number[0] != 0x80 && number[number.len() - 1] < 0x80;
+            valid.then(|| {
+                number
+                    .iter()
+                    .fold(0, |value, byte| value << 7 | u64::from(byte & 0x7f))
+            })
+        })
+        .collect();
     match numbers.as_deref() {
         Some([first, rest @ ..]) => {
             // The encoding joins the first two numbers: 40 * a + b, with a <= 2.
             let a = (first / 40).min(2);
-            let b = first - 40 * a;
-            rest.iter().fold(format!("{a}.{b}"), |text, number| {
-                format!("{text}.{number}")
-            })
+            [a, first - 40 * a]
+                .iter()
+                .chain(rest)
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(".")
         }
         _ => format!("{:02x?}", oid.as_bytes()),
     }
@@ -821,23 +833,37 @@ mod tests {
             .other("1.2.3.5")
             .build();
         let custom_only = ExtendedKeyUsage::new().other("2.999.1").build();
-        // 2^70 does not fit into 64 bits
-        let large_number = ExtendedKeyUsage::new()
-            .other("2.25.1180591620717411303424")
-            .build();
-        for (eku, oids) in [
-            (mixed, "1.2.3.4, 1.2.3.5"),
-            (custom_only, "2.999.1"),
-            (
-                large_number,
-                "[69, 81, 80, 80, 80, 80, 80, 80, 80, 80, 80, 00]",
-            ),
-        ] {
+        for (eku, oids) in [(mixed, "1.2.3.4, 1.2.3.5"), (custom_only, "2.999.1")] {
             assert_rejected(
                 eku.unwrap(),
                 &format!("unsupported extended key usage: {oids}"),
             );
         }
+    }
+
+    #[test]
+    fn converts_oid_to_string() {
+        let oids: [(&[u8], &str); 8] = [
+            (b"\x2b\x06\x01", "1.3.6.1"),
+            (b"\x78", "2.40"),
+            (b"\x88\x37\x01", "2.999.1"),
+            (
+                b"\x2a\xff\xff\xff\xff\xff\xff\xff\xff\x7f",
+                "1.2.9223372036854775807",
+            ),
+            // too large number
+            (
+                b"\x2a\x81\x80\x80\x80\x80\x80\x80\x80\x80\x00",
+                "[2a, 81, 80, 80, 80, 80, 80, 80, 80, 80, 00]",
+            ),
+            // last number without an end
+            (b"\x2a\x03\x82", "[2a, 03, 82]"),
+            // number with a leading zero
+            (b"\x2a\x80\x02", "[2a, 80, 02]"),
+            (b"", "[]"),
+        ];
+        let texts = oids.map(|(der, _)| super::oid_to_string(&super::Oid::new(der.into())));
+        assert_eq!(texts, oids.map(|(_, text)| text));
     }
 
     #[test]
