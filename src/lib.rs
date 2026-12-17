@@ -102,8 +102,6 @@ fn default_key_usage() -> Result<openssl::x509::X509Extension, openssl::error::E
     openssl::x509::extension::KeyUsage::new()
         .critical()
         .digital_signature()
-        .non_repudiation()
-        .key_encipherment()
         .build()
 }
 
@@ -629,10 +627,7 @@ mod tests {
         );
         for (name, value) in [
             ("Basic Constraints", "critical CA:FALSE"),
-            (
-                "Key Usage",
-                "critical Digital Signature, Non Repudiation, Key Encipherment",
-            ),
+            ("Key Usage", "critical Digital Signature"),
             (
                 "Extended Key Usage",
                 "critical TLS Web Client Authentication",
@@ -1088,10 +1083,7 @@ mod tests {
         assert!(text.contains("CA:FALSE"), "{text}");
         assert!(!text.contains("pathlen"), "{text}");
         assert!(text.contains("TLS Web Client Authentication"), "{text}");
-        assert!(
-            text.contains("Digital Signature, Non Repudiation, Key Encipherment"),
-            "{text}"
-        );
+        assert!(text.contains("Digital Signature\n"), "{text}");
     }
 
     /// Returns the values of all extensions with this name in the text output.
@@ -1110,12 +1102,12 @@ mod tests {
     #[test]
     fn adds_defaults_for_missing_extensions() {
         const CA_FALSE: &str = "critical CA:FALSE";
-        const KEY_USAGE: &str = "critical Digital Signature, Non Repudiation, Key Encipherment";
+        const KEY_USAGE: &str = "critical Digital Signature";
         const CLIENT_AUTH: &str = "critical TLS Web Client Authentication";
 
         // name and value in the CSR; basic constraints, key usage and extended
         // key usage in the certificate
-        let exts: [(&str, &[u8], [&str; 3]); 6] = [
+        let exts: [(&str, &[u8], [&str; 3]); 7] = [
             (
                 "extendedKeyUsage",
                 b"\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x02",
@@ -1130,6 +1122,15 @@ mod tests {
                 "keyUsage",
                 b"\x03\x02\x07\x80",
                 [CA_FALSE, "Digital Signature", ""],
+            ),
+            (
+                "keyUsage",
+                b"\x03\x02\x05\xe0",
+                [
+                    CA_FALSE,
+                    "Digital Signature, Non Repudiation, Key Encipherment",
+                    "",
+                ],
             ),
             (
                 "basicConstraints",
