@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.6] Q4 2026
+- return an error for a CSR with a critical extension that is not supported, e.g. name constraints, or with a critical subject alternative name without a supported name; these extensions were left out of the certificate before
+
 ## [0.5.5] Q4 2026
 - return an error for a CSR with an unsupported extended key usage, e.g. a custom OID; it was left out of the certificate before
 
