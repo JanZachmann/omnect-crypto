@@ -59,6 +59,29 @@ fn oid_to_string(oid: &Oid) -> String {
     }
 }
 
+fn default_basic_constraints() -> Result<openssl::x509::X509Extension, openssl::error::ErrorStack> {
+    openssl::x509::extension::BasicConstraints::new()
+        .critical()
+        .build()
+}
+
+fn default_extended_key_usage() -> Result<openssl::x509::X509Extension, openssl::error::ErrorStack>
+{
+    openssl::x509::extension::ExtendedKeyUsage::new()
+        .critical()
+        .client_auth()
+        .build()
+}
+
+fn default_key_usage() -> Result<openssl::x509::X509Extension, openssl::error::ErrorStack> {
+    openssl::x509::extension::KeyUsage::new()
+        .critical()
+        .digital_signature()
+        .non_repudiation()
+        .key_encipherment()
+        .build()
+}
+
 #[derive(Clone)]
 pub struct Crypto {
     pub ca_key: openssl::pkey::PKey<openssl::pkey::Private>,
@@ -102,31 +125,26 @@ impl Crypto {
         &self,
         cert_builder: &mut openssl::x509::X509Builder,
     ) -> Result<(), anyhow::Error> {
-        let basic_constraints = openssl::x509::extension::BasicConstraints::new()
-            .critical()
-            .build()?;
-        cert_builder.append_extension(basic_constraints)?;
-        let eku = openssl::x509::extension::ExtendedKeyUsage::new()
-            .critical()
-            .client_auth()
-            .build()?;
-        cert_builder.append_extension(eku)?;
-        let ku = openssl::x509::extension::KeyUsage::new()
-            .critical()
-            .digital_signature()
-            .non_repudiation()
-            .key_encipherment()
-            .build()?;
-        cert_builder.append_extension(ku)?;
+        cert_builder.append_extension(default_basic_constraints()?)?;
+        cert_builder.append_extension(default_extended_key_usage()?)?;
+        cert_builder.append_extension(default_key_usage()?)?;
         Ok(())
     }
 
+    /// Copies the supported extensions of a CSR. If it does not request a CA
+    /// certificate, missing basic constraints get the default, and so do key
+    /// usage and extended key usage if the CSR has neither of them.
     pub fn copy_extensions(
         &self,
         extensions: &openssl::stack::Stack<openssl::x509::X509Extension>,
         cert_builder: &mut openssl::x509::X509Builder,
         ca_cert: &openssl::x509::X509,
     ) -> Result<(), anyhow::Error> {
+        let mut has_basic_constraints = false;
+        let mut has_key_usage = false;
+        let mut has_extended_key_usage = false;
+        let mut is_ca = false;
+        let mut key_cert_sign = false;
         for ext in extensions.iter() {
             let ext_der = ext.to_der()?;
             debug!("{:x?}", ext_der);
@@ -208,6 +226,8 @@ impl Crypto {
                             cert_builder.append_extension(san_ext)?;
                         }
                         ParsedExtension::KeyUsage(ku) => {
+                            has_key_usage = true;
+                            key_cert_sign |= ku.key_cert_sign();
                             // RFC 5280 defines 9 usage bits.
                             anyhow::ensure!(
                                 ku.flags & 0x1ff != 0,
@@ -247,6 +267,8 @@ impl Crypto {
                             cert_builder.append_extension(out.build()?)?;
                         }
                         ParsedExtension::BasicConstraints(bc) => {
+                            has_basic_constraints = true;
+                            is_ca |= bc.ca;
                             let mut out = &mut openssl::x509::extension::BasicConstraints::new();
                             if ext.critical {
                                 out = out.critical();
@@ -261,6 +283,7 @@ impl Crypto {
                             cert_builder.append_extension(out.build()?)?;
                         }
                         ParsedExtension::ExtendedKeyUsage(eku) => {
+                            has_extended_key_usage = true;
                             anyhow::ensure!(
                                 !eku.ocsp_signing && !eku.any,
                                 "CSR requests a forbidden extended key usage (OCSPSigning or anyExtendedKeyUsage)"
@@ -306,7 +329,7 @@ impl Crypto {
                         ParsedExtension::ParseError { error } => {
                             anyhow::bail!(
                                 "CSR has an extension {} that cannot be parsed: {error}",
-                                ext.oid
+                                oid_to_string(&ext.oid)
                             );
                         }
                         _ => {
@@ -321,6 +344,26 @@ impl Crypto {
                 }
                 Err(err) => anyhow::bail!("CSR has an extension that cannot be parsed: {err}"),
             }
+        }
+
+        // The defaults do not fit a CA: without keyCertSign it cannot sign, and
+        // its extended key usage also limits the certificates below it.
+        if is_ca {
+            return Ok(());
+        }
+        // RFC 5280 allows keyCertSign only together with CA:TRUE.
+        anyhow::ensure!(
+            !key_cert_sign,
+            "CSR requests the key usage keyCertSign without the basic constraint CA:TRUE"
+        );
+        if !has_basic_constraints {
+            cert_builder.append_extension(default_basic_constraints()?)?;
+        }
+        // A default next to a requested usage can contradict it, e.g. clientAuth
+        // next to a key usage without digitalSignature.
+        if !has_key_usage && !has_extended_key_usage {
+            cert_builder.append_extension(default_extended_key_usage()?)?;
+            cert_builder.append_extension(default_key_usage()?)?;
         }
         Ok(())
     }
@@ -367,12 +410,7 @@ impl Crypto {
                 let extensions = csr
                     .extensions()
                     .context("CSR has extensions that cannot be parsed")?;
-                if extensions.is_empty() {
-                    debug!("No extensions from CSR, use the defaults");
-                    self.default_extensions(&mut cert_builder)?;
-                } else {
-                    self.copy_extensions(&extensions, &mut cert_builder, ca_cert)?;
-                }
+                self.copy_extensions(&extensions, &mut cert_builder, ca_cert)?;
             }
             None => {
                 self.default_extensions(&mut cert_builder)?;
@@ -540,6 +578,19 @@ mod tests {
             format!("{:?}", device_cert.signature_algorithm().object()),
             "sha256WithRSAEncryption"
         );
+        for (name, value) in [
+            ("Basic Constraints", "critical CA:FALSE"),
+            (
+                "Key Usage",
+                "critical Digital Signature, Non Repudiation, Key Encipherment",
+            ),
+            (
+                "Extended Key Usage",
+                "critical TLS Web Client Authentication",
+            ),
+        ] {
+            assert_eq!(extension_values(&device_cert, name), [value]);
+        }
         Ok(())
     }
 
@@ -551,7 +602,14 @@ mod tests {
         crypto.verify_flags |= openssl::x509::verify::X509VerifyFlags::X509_STRICT;
 
         // verifies the new certificate with the flags of `crypto`
-        crypto.create_cert_and_key("TestDevice", 1).unwrap();
+        let (cert, key) = crypto.create_cert_and_key("TestDevice", 1).unwrap();
+
+        // this CSR has only the extended key usage clientAuth
+        let csr = super::Crypto::create_csr_from_key_and_cert_raw(&key, &cert).unwrap();
+        let csr = openssl::x509::X509Req::from_pem(&csr).unwrap();
+        crypto
+            .create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1)
+            .unwrap();
     }
 
     #[test]
@@ -929,6 +987,108 @@ mod tests {
             text.contains("Digital Signature, Non Repudiation, Key Encipherment"),
             "{text}"
         );
+    }
+
+    /// Returns the values of all extensions with this name in the text output.
+    fn extension_values(cert: &openssl::x509::X509, name: &str) -> Vec<String> {
+        let text = cert_text(cert);
+        let lines: Vec<_> = text.lines().map(str::trim).collect();
+        lines
+            .windows(2)
+            .filter_map(|pair| {
+                let flag = pair[0].strip_prefix(&format!("X509v3 {name}:"))?;
+                Some(format!("{flag} {}", pair[1]).trim().to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn adds_defaults_for_missing_extensions() {
+        const CA_FALSE: &str = "critical CA:FALSE";
+        const KEY_USAGE: &str = "critical Digital Signature, Non Repudiation, Key Encipherment";
+        const CLIENT_AUTH: &str = "critical TLS Web Client Authentication";
+
+        // name and value in the CSR; basic constraints, key usage and extended
+        // key usage in the certificate
+        let exts: [(&str, &[u8], [&str; 3]); 7] = [
+            (
+                "extendedKeyUsage",
+                b"\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x02",
+                [CA_FALSE, "", "TLS Web Client Authentication"],
+            ),
+            (
+                "extendedKeyUsage",
+                b"\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x01",
+                [CA_FALSE, "", "TLS Web Server Authentication"],
+            ),
+            (
+                "keyUsage",
+                b"\x03\x02\x07\x80",
+                [CA_FALSE, "Digital Signature", ""],
+            ),
+            (
+                "basicConstraints",
+                b"\x30\x00",
+                ["CA:FALSE", KEY_USAGE, CLIENT_AUTH],
+            ),
+            // DNS:ok.de
+            (
+                "subjectAltName",
+                b"\x30\x07\x82\x05ok.de",
+                [CA_FALSE, KEY_USAGE, CLIENT_AUTH],
+            ),
+            // URI:a:b, which is not copied
+            (
+                "subjectAltName",
+                b"\x30\x05\x86\x03a:b",
+                [CA_FALSE, KEY_USAGE, CLIENT_AUTH],
+            ),
+            (
+                "1.2.3.4",
+                b"\x04\x01\x00",
+                [CA_FALSE, KEY_USAGE, CLIENT_AUTH],
+            ),
+        ];
+        for (name, der, expected) in exts {
+            let cert = sign_csr_with(vec![extension(name, der)]);
+            let values = ["Basic Constraints", "Key Usage", "Extended Key Usage"]
+                .map(|name| extension_values(&cert, name).join("; "));
+            assert_eq!(values, expected, "{name} {der:x?}");
+        }
+    }
+
+    #[test]
+    fn adds_no_defaults_for_ca() {
+        // the extensions that IoT Edge requests for its CA certificate
+        let key_usage = critical_extension("keyUsage", b"\x03\x02\x02\x84");
+        let ca = || critical_extension("basicConstraints", b"\x30\x06\x01\x01\xff\x02\x01\x00");
+        for (exts, expected) in [
+            (
+                vec![key_usage, ca()],
+                vec!["critical Digital Signature, Certificate Sign"],
+            ),
+            (vec![ca()], vec![]),
+        ] {
+            let cert = sign_csr_with(exts);
+            assert_eq!(
+                extension_values(&cert, "Basic Constraints"),
+                ["critical CA:TRUE, pathlen:0"]
+            );
+            assert_eq!(extension_values(&cert, "Key Usage"), expected);
+            assert!(extension_values(&cert, "Extended Key Usage").is_empty());
+        }
+    }
+
+    #[test]
+    fn rejects_key_cert_sign_without_ca() {
+        let key_cert_sign = || extension("keyUsage", b"\x03\x02\x02\x04");
+        let ca_false = extension("basicConstraints", b"\x30\x00");
+        for exts in [vec![key_cert_sign()], vec![key_cert_sign(), ca_false]] {
+            match try_sign_csr_with(exts) {
+                Ok(cert) => panic!("no error, got: {}", cert_text(&cert)),
+                Err(err) => assert!(err.to_string().contains("keyCertSign"), "{err:#}"),
+            }
+        }
     }
 
     #[test]
