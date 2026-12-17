@@ -7,19 +7,16 @@ license = "MIT OR Apache-2.0"
 name = "omnect-crypto"
 readme = "README.md"
 repository = "https://github.com/omnect/omnect-crypto.git"
-version = "0.5.0"
+version = "0.5.1"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
 anyhow = "1"
 byteorder = "1.5"
-der = "0.7"
-der-parser = { version = "8.1", default-features = false, features = ["bigint"] }
 log = "0.4"
-openssl = "0.10"
-openssl-sys = "0.9"
-x509-parser = "0.15"
+openssl = "0.10.81"
+x509-parser = "0.18"
 
 [dev-dependencies]
-env_logger = "*"
+env_logger = "0.11"
