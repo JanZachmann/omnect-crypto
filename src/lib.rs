@@ -263,7 +263,9 @@ impl Crypto {
         csr: &Option<openssl::x509::X509Req>,
         days: u32,
     ) -> Result<openssl::x509::X509> {
-        let serial_number = openssl::bn::BigNum::from_u32(1)?;
+        // RFC 5280: the serial number must be positive and have at most 20 bytes. DER needs one bit for the sign.
+        let mut serial_number = openssl::bn::BigNum::new()?;
+        serial_number.rand(159, openssl::bn::MsbOption::ONE, false)?;
         let serial_number_asn = openssl::asn1::Asn1Integer::from_bn(&serial_number)?;
         let not_before = openssl::asn1::Asn1Time::days_from_now(0)?;
         let not_after = openssl::asn1::Asn1Time::days_from_now(days)?;
@@ -691,6 +693,17 @@ mod tests {
             text.contains("Digital Signature, Non Repudiation, Key Encipherment"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn creates_certs_with_different_positive_serial_numbers() {
+        let certs = [sign_csr_with(vec![]), sign_csr_with(vec![])];
+        let serials = certs.map(|cert| cert.serial_number().to_bn().unwrap());
+        for serial in &serials {
+            assert!(!serial.is_negative(), "{serial}");
+            assert_eq!(serial.num_bits(), 159, "{serial}");
+        }
+        assert_ne!(serials[0], serials[1]);
     }
 
     #[test]
