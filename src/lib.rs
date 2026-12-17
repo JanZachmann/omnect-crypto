@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
-use std::sync::Once;
-use x509_parser::prelude::FromDer;
-use x509_parser::extensions::ParsedExtension;
-use std::io::Cursor;
 use byteorder::{BigEndian, ReadBytesExt};
-use log::debug;
 use der_parser::oid;
+use log::debug;
+use std::io::Cursor;
+use std::sync::Once;
+use x509_parser::extensions::ParsedExtension;
+use x509_parser::prelude::FromDer;
 
 static OPENSSL_INIT_ONCE: Once = Once::new();
 
@@ -35,11 +35,7 @@ impl Crypto {
         })
     }
 
-    pub fn create_cert_and_key(
-        &self,
-        name: &str,
-        days: u32,
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
+    pub fn create_cert_and_key(&self, name: &str, days: u32) -> Result<(Vec<u8>, Vec<u8>)> {
         let key = openssl::rsa::Rsa::generate(4096).with_context(|| "Could not generate key.")?;
         let private_key_pem = key.private_key_to_pem()?;
 
@@ -99,57 +95,86 @@ impl Crypto {
                     match parsed_ext {
                         ParsedExtension::SubjectAlternativeName(san) => {
                             let ext_ctx = cert_builder.x509v3_context(Some(ca_cert), None);
-                            let mut san_ext = &mut openssl::x509::extension::SubjectAlternativeName::new();
+                            let mut san_ext =
+                                &mut openssl::x509::extension::SubjectAlternativeName::new();
                             if ext.critical {
                                 san_ext = san_ext.critical();
                             }
 
-                            for item  in san.general_names.iter() {
+                            for item in san.general_names.iter() {
                                 match item {
                                     x509_parser::prelude::GeneralName::DNSName(name) => {
                                         san_ext.dns(name);
                                     }
                                     x509_parser::prelude::GeneralName::IPAddress(ip) => {
-                                        if ip.len() == 4 { // ipv4
+                                        if ip.len() == 4 {
+                                            // ipv4
                                             // ip is in network byte order (bit endian)
                                             let mut rdr = Cursor::new(ip);
                                             let addr = rdr.read_u32::<BigEndian>().unwrap();
                                             let ipv4 = std::net::Ipv4Addr::from(addr);
                                             san_ext.ip(&ipv4.to_string());
-                                        } else if ip.len() == 16 { // ipv6
+                                        } else if ip.len() == 16 {
+                                            // ipv6
                                             // ip is in network byte order (bit endian)
                                             let mut rdr = Cursor::new(ip);
                                             let addr = rdr.read_u128::<BigEndian>().unwrap();
                                             let ipv6 = std::net::Ipv6Addr::from(addr);
                                             san_ext.ip(&ipv6.to_string());
                                         } else {
-                                            debug!("invalid IP address encoded {:?}",ip);
+                                            debug!("invalid IP address encoded {:?}", ip);
                                         }
-                                    },
-                                    _ => { debug!("SAN type not supported: {:?}",item) }
+                                    }
+                                    _ => {
+                                        debug!("SAN type not supported: {:?}", item)
+                                    }
                                 }
                             }
                             let san_ext = san_ext.build(&ext_ctx)?;
                             cert_builder.append_extension(san_ext)?;
-                        },
+                        }
                         ParsedExtension::KeyUsage(ku) => {
                             let mut out = &mut openssl::x509::extension::KeyUsage::new();
-                            if ext.critical { out = out.critical(); }
-                            if ku.crl_sign() { out = out.crl_sign(); }
-                            if ku.data_encipherment() { out = out.data_encipherment(); }
-                            if ku.decipher_only() { out = out.decipher_only(); }
-                            if ku.digital_signature() { out = out.digital_signature(); }
-                            if ku.encipher_only() { out = out.encipher_only(); }
-                            if ku.key_agreement() { out = out.key_agreement(); }
-                            if ku.key_cert_sign() { out = out.key_cert_sign(); }
-                            if ku.key_encipherment() { out = out.key_encipherment(); }
-                            if ku.non_repudiation() { out = out.non_repudiation(); }
+                            if ext.critical {
+                                out = out.critical();
+                            }
+                            if ku.crl_sign() {
+                                out = out.crl_sign();
+                            }
+                            if ku.data_encipherment() {
+                                out = out.data_encipherment();
+                            }
+                            if ku.decipher_only() {
+                                out = out.decipher_only();
+                            }
+                            if ku.digital_signature() {
+                                out = out.digital_signature();
+                            }
+                            if ku.encipher_only() {
+                                out = out.encipher_only();
+                            }
+                            if ku.key_agreement() {
+                                out = out.key_agreement();
+                            }
+                            if ku.key_cert_sign() {
+                                out = out.key_cert_sign();
+                            }
+                            if ku.key_encipherment() {
+                                out = out.key_encipherment();
+                            }
+                            if ku.non_repudiation() {
+                                out = out.non_repudiation();
+                            }
                             cert_builder.append_extension(out.build()?)?;
                         }
                         ParsedExtension::BasicConstraints(bc) => {
                             let mut out = &mut openssl::x509::extension::BasicConstraints::new();
-                            if ext.critical { out = out.critical(); }
-                            if bc.ca { out = out.ca().pathlen(0); }
+                            if ext.critical {
+                                out = out.critical();
+                            }
+                            if bc.ca {
+                                out = out.ca().pathlen(0);
+                            }
                             // Security constraint - least priviledge:
                             //   Do not copy pathlen from CSR, instead force it to 0 so the cert only can sign leaf certs.
                             // Next line would use pathlen from CSR:
@@ -158,33 +183,45 @@ impl Crypto {
                         }
                         ParsedExtension::ExtendedKeyUsage(eku) => {
                             let mut out = &mut openssl::x509::extension::ExtendedKeyUsage::new();
-                            if ext.critical { out = out.critical(); }
-                            if eku.client_auth { out = out.client_auth(); }
-                            if eku.code_signing { out = out.code_signing(); }
-                            if eku.email_protection { out = out.email_protection(); }
+                            if ext.critical {
+                                out = out.critical();
+                            }
+                            if eku.client_auth {
+                                out = out.client_auth();
+                            }
+                            if eku.code_signing {
+                                out = out.code_signing();
+                            }
+                            if eku.email_protection {
+                                out = out.email_protection();
+                            }
                             if eku.ocsp_signing {
-                                let oid: [u8;8] = oid!(raw 1.3.6.1.5.5.7.3.9);
+                                let oid: [u8; 8] = oid!(raw 1.3.6.1.5.5.7.3.9);
                                 out = out.other(std::str::from_utf8(&oid).unwrap());
                             }
-                            if eku.server_auth { out = out.server_auth(); }
-                            if eku.time_stamping { out = out.time_stamping(); }
+                            if eku.server_auth {
+                                out = out.server_auth();
+                            }
+                            if eku.time_stamping {
+                                out = out.time_stamping();
+                            }
                             if eku.any {
-                                let oid: [u8;4] = oid!(raw 2.5.29.37.0);
+                                let oid: [u8; 4] = oid!(raw 2.5.29.37.0);
                                 out = out.other(std::str::from_utf8(&oid).unwrap());
                             }
                             cert_builder.append_extension(out.build()?)?;
                         }
-                        ParsedExtension::UnsupportedExtension{oid} => {
+                        ParsedExtension::UnsupportedExtension { oid } => {
                             debug!("unsupported extension: {:?}", oid);
                             continue;
-                        },
-                        ParsedExtension::ParseError{error} => {
+                        }
+                        ParsedExtension::ParseError { error } => {
                             debug!("error in parsing extension: {:?}", error);
                             continue;
                         }
                         _ => {} // ignore extension
                     }
-                },
+                }
                 _ => {
                     debug!("x509 extension parsing failed: {:?}", res);
                 }
@@ -206,9 +243,7 @@ impl Crypto {
         let not_after = openssl::asn1::Asn1Time::days_from_now(days)?;
 
         let subject_name = match csr {
-            Some(csr) => {
-                csr.subject_name()
-            },
+            Some(csr) => csr.subject_name(),
             None => {
                 let mut subject_name = openssl::x509::X509NameBuilder::new()?;
                 subject_name.append_entry_by_text("C", "DE")?;
@@ -229,7 +264,7 @@ impl Crypto {
         let ca_cert = self.ca_cert_stack.first().unwrap(); // safe here
         let issuer = ca_cert.subject_name();
         cert_builder.set_issuer_name(issuer)?;
-    
+
         match csr {
             Some(csr) => {
                 // Copy extensions from CSR if present
@@ -242,10 +277,10 @@ impl Crypto {
                         self.default_extensions(&mut cert_builder)?;
                     }
                 }
-            },
+            }
             None => {
                 self.default_extensions(&mut cert_builder)?;
-            },
+            }
         }
 
         let ski = openssl::x509::extension::SubjectKeyIdentifier::new()
@@ -392,8 +427,7 @@ mod tests {
         let ca_cert = create_cert_from_scatch(&key);
 
         let crypto = super::Crypto::new(&private_key_pem, &ca_cert)?;
-        let (device_cert_pem, device_key_pem) =
-            crypto.create_cert_and_key("TestDevice", 1)?;
+        let (device_cert_pem, device_key_pem) = crypto.create_cert_and_key("TestDevice", 1)?;
 
         // keys and certs need to be parseable PEM
         let device_private_key = openssl::rsa::Rsa::private_key_from_pem(&device_key_pem)?;
@@ -436,38 +470,54 @@ mod tests {
         env_logger::init();
         let rootca_key_str = std::fs::read_to_string("test-data/root-ca.key").unwrap();
         let rootca_cert_str = std::fs::read_to_string("test-data/root-ca.crt").unwrap();
-        let crypto = crate::Crypto::new(rootca_key_str.as_bytes(), rootca_cert_str.as_bytes()).unwrap();
+        let crypto =
+            crate::Crypto::new(rootca_key_str.as_bytes(), rootca_cert_str.as_bytes()).unwrap();
 
-        let intermediate_csr_str = std::fs::read_to_string("test-data/intermediate-ca.csr").unwrap();
+        let intermediate_csr_str =
+            std::fs::read_to_string("test-data/intermediate-ca.csr").unwrap();
         let pkcs10 = openssl::x509::X509Req::from_pem(intermediate_csr_str.as_bytes())
-            .with_context(|| "couldn't read in certificate sign request as pem").unwrap();
+            .with_context(|| "couldn't read in certificate sign request as pem")
+            .unwrap();
 
         let pub_key = pkcs10
             .public_key()
-            .with_context(|| "couldn't extract public key from certificate signing request").unwrap();
+            .with_context(|| "couldn't extract public key from certificate signing request")
+            .unwrap();
 
         debug!("pkcs10 subject_name: {:?}", pkcs10.subject_name());
         let cname = pkcs10
             .subject_name()
             .entries_by_nid(openssl::nid::Nid::COMMONNAME)
             .next()
-            .with_context(|| "failed to get common name from csr").unwrap()
+            .with_context(|| "failed to get common name from csr")
+            .unwrap()
             .data()
             .as_utf8()
-            .with_context(|| "couldn't convert csr cname to openssl string").unwrap()
+            .with_context(|| "couldn't convert csr cname to openssl string")
+            .unwrap()
             .to_string();
 
-        let cert = crypto.create_cert(&pub_key, &cname, &Some(pkcs10), 1).unwrap();
-        std::fs::write("generated_intermediate.crt",&cert.to_pem().unwrap()).unwrap();
+        let cert = crypto
+            .create_cert(&pub_key, &cname, &Some(pkcs10), 1)
+            .unwrap();
+        std::fs::write("generated_intermediate.crt", &cert.to_pem().unwrap()).unwrap();
 
         let response = std::process::Command::new("openssl")
-            .args(["x509","-text","-in","generated_intermediate.crt","-noout"])
-            .output().unwrap().stdout;
+            .args([
+                "x509",
+                "-text",
+                "-in",
+                "generated_intermediate.crt",
+                "-noout",
+            ])
+            .output()
+            .unwrap()
+            .stdout;
         let response = std::str::from_utf8(&response).unwrap();
 
         assert!(response.contains("CA:TRUE, pathlen:0")); // Basic Constaints CA, pathlen 0 - note that CSR has pathlen 1, this change is intentional.
         assert!(response.contains("DNS:testdomain.de, IP Address:127.0.0.1")); // Subject Alternative Name
-        assert!(response.contains("Digital Signature, Certificate Sign, CRL Sign")); // KeyUsage
-
+        assert!(response.contains("Digital Signature, Certificate Sign, CRL Sign"));
+        // KeyUsage
     }
 }
