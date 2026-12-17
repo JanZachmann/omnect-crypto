@@ -105,6 +105,16 @@ fn default_key_usage() -> Result<openssl::x509::X509Extension, openssl::error::E
         .build()
 }
 
+/// Decides whether a CSR may request CA rights: the basic constraint CA:TRUE or
+/// the key usages keyCertSign and cRLSign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaRights {
+    /// A CSR that requests CA rights is an error.
+    Deny,
+    /// The certificate gets the CA rights that the CSR requests.
+    Allow,
+}
+
 #[derive(Clone)]
 pub struct Crypto {
     pub ca_key: openssl::pkey::PKey<openssl::pkey::Private>,
@@ -138,7 +148,7 @@ impl Crypto {
 
         let pkey = openssl::pkey::PKey::from_rsa(pub_key)?;
 
-        let device_cert = self.create_cert(&pkey, name, &None, days)?;
+        let device_cert = self.create_cert(&pkey, name, &None, days, CaRights::Deny)?;
         let device_cert_pem = device_cert.to_pem()?;
 
         Ok((device_cert_pem, private_key_pem))
@@ -166,12 +176,14 @@ impl Crypto {
         extensions: &openssl::stack::Stack<openssl::x509::X509Extension>,
         cert_builder: &mut openssl::x509::X509Builder,
         ca_cert: &openssl::x509::X509,
+        ca_rights: CaRights,
     ) -> Result<(), anyhow::Error> {
         let mut has_basic_constraints = false;
         let mut has_key_usage = false;
         let mut has_extended_key_usage = false;
         let mut is_ca = false;
         let mut key_cert_sign = false;
+        let mut crl_sign = false;
         let mut seen_oids = HashSet::new();
         for ext in extensions.iter() {
             let ext_der = ext.to_der()?;
@@ -265,6 +277,7 @@ impl Crypto {
                         ParsedExtension::KeyUsage(ku) => {
                             has_key_usage = true;
                             key_cert_sign = ku.key_cert_sign();
+                            crl_sign = ku.crl_sign();
                             // RFC 5280 defines 9 usage bits.
                             anyhow::ensure!(
                                 ku.flags & 0x1ff != 0,
@@ -383,6 +396,10 @@ impl Crypto {
             }
         }
 
+        anyhow::ensure!(
+            ca_rights == CaRights::Allow || !(is_ca || key_cert_sign || crl_sign),
+            "CSR requests CA rights (CA:TRUE, keyCertSign or cRLSign), but the caller does not allow them"
+        );
         // The defaults do not fit a CA: without keyCertSign it cannot sign, and
         // its extended key usage also limits the certificates below it.
         if is_ca {
@@ -405,12 +422,15 @@ impl Crypto {
         Ok(())
     }
 
+    /// Without a CSR, the certificate has the subject `cn` and never gets CA
+    /// rights, also with `CaRights::Allow`.
     pub fn create_cert(
         &self,
         pub_key: &openssl::pkey::PKey<openssl::pkey::Public>,
         cn: &str,
         csr: &Option<openssl::x509::X509Req>,
         days: u32,
+        ca_rights: CaRights,
     ) -> Result<openssl::x509::X509> {
         // RFC 5280: the serial number must be positive and have at most 20 bytes. DER needs one bit for the sign.
         let mut serial_number = openssl::bn::BigNum::new()?;
@@ -457,7 +477,7 @@ impl Crypto {
                 let extensions = csr
                     .extensions()
                     .context("CSR has extensions that cannot be parsed")?;
-                self.copy_extensions(&extensions, &mut cert_builder, ca_cert)?;
+                self.copy_extensions(&extensions, &mut cert_builder, ca_cert, ca_rights)?;
             }
             None => {
                 self.default_extensions(&mut cert_builder)?;
@@ -652,7 +672,13 @@ mod tests {
         let csr = super::Crypto::create_csr_from_key_and_cert_raw(&key, &cert).unwrap();
         let csr = openssl::x509::X509Req::from_pem(&csr).unwrap();
         crypto
-            .create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1)
+            .create_cert(
+                &csr.public_key().unwrap(),
+                "",
+                &Some(csr),
+                1,
+                super::CaRights::Deny,
+            )
             .unwrap();
     }
 
@@ -706,7 +732,7 @@ mod tests {
             .unwrap();
 
         let cert = crypto
-            .create_cert(&pub_key, &cname, &Some(pkcs10), 1)
+            .create_cert(&pub_key, &cname, &Some(pkcs10), 1, crate::CaRights::Allow)
             .unwrap();
         let response = String::from_utf8(cert.to_text().unwrap()).unwrap();
 
@@ -745,6 +771,10 @@ mod tests {
     fn try_sign_csr_with(
         exts: Vec<openssl::x509::X509Extension>,
     ) -> anyhow::Result<openssl::x509::X509> {
+        try_sign_csr(csr_with(exts), crate::CaRights::Deny)
+    }
+
+    fn csr_with(exts: Vec<openssl::x509::X509Extension>) -> openssl::x509::X509Req {
         let key = openssl::rsa::Rsa::generate(2048).unwrap();
         let key = openssl::pkey::PKey::from_rsa(key).unwrap();
         let mut csr_builder = openssl::x509::X509Req::builder().unwrap();
@@ -759,11 +789,14 @@ mod tests {
         csr_builder
             .sign(&key, openssl::hash::MessageDigest::sha256())
             .unwrap();
-        try_sign_csr(csr_builder.build())
+        csr_builder.build()
     }
 
-    fn try_sign_csr(csr: openssl::x509::X509Req) -> anyhow::Result<openssl::x509::X509> {
-        test_ca().create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1)
+    fn try_sign_csr(
+        csr: openssl::x509::X509Req,
+        ca_rights: crate::CaRights,
+    ) -> anyhow::Result<openssl::x509::X509> {
+        test_ca().create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1, ca_rights)
     }
 
     fn cert_text(cert: &openssl::x509::X509) -> String {
@@ -808,7 +841,7 @@ mod tests {
         der[oid - 2] = 0x04;
         let csr = openssl::x509::X509Req::from_der(&der).unwrap();
 
-        match test_ca().create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1) {
+        match try_sign_csr(csr, crate::CaRights::Deny) {
             Ok(cert) => panic!("no error, got: {}", cert_text(&cert)),
             Err(err) => assert_eq!(err.to_string(), "CSR has extensions that cannot be parsed"),
         }
@@ -1169,7 +1202,7 @@ mod tests {
             ),
             (vec![ca()], vec![]),
         ] {
-            let cert = sign_csr_with(exts);
+            let cert = try_sign_csr(csr_with(exts), crate::CaRights::Allow).unwrap();
             assert_eq!(
                 extension_values(&cert, "Basic Constraints"),
                 ["critical CA:TRUE, pathlen:0"]
@@ -1184,10 +1217,51 @@ mod tests {
         let key_cert_sign = || extension("keyUsage", b"\x03\x02\x02\x04");
         let ca_false = extension("basicConstraints", b"\x30\x00");
         for exts in [vec![key_cert_sign()], vec![key_cert_sign(), ca_false]] {
-            match try_sign_csr_with(exts) {
+            match try_sign_csr(csr_with(exts), crate::CaRights::Allow) {
                 Ok(cert) => panic!("no error, got: {}", cert_text(&cert)),
-                Err(err) => assert!(err.to_string().contains("keyCertSign"), "{err:#}"),
+                Err(err) => assert!(err.to_string().contains("keyCertSign without"), "{err:#}"),
             }
+        }
+    }
+
+    #[test]
+    fn rejects_ca_rights_without_permission() {
+        let ca = || critical_extension("basicConstraints", b"\x30\x03\x01\x01\xff");
+        let digital_signature = extension("keyUsage", b"\x03\x02\x07\x80");
+        let key_cert_sign = extension("keyUsage", b"\x03\x02\x02\x04");
+        let crl_sign = extension("keyUsage", b"\x03\x02\x01\x02");
+        let intermediate_csr = std::fs::read("test-data/intermediate-ca.csr").unwrap();
+
+        for csr in [
+            openssl::x509::X509Req::from_pem(&intermediate_csr).unwrap(),
+            csr_with(vec![ca()]),
+            csr_with(vec![ca(), digital_signature]),
+            csr_with(vec![key_cert_sign]),
+            csr_with(vec![crl_sign]),
+        ] {
+            match try_sign_csr(csr, crate::CaRights::Deny) {
+                Ok(cert) => panic!("no error, got: {}", cert_text(&cert)),
+                Err(err) => assert!(
+                    err.to_string().contains("CSR requests CA rights"),
+                    "{err:#}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn permission_for_ca_rights_adds_none() {
+        let crl_sign = extension("keyUsage", b"\x03\x02\x01\x02");
+        for (exts, key_usage) in [
+            (vec![], "critical Digital Signature"),
+            (vec![crl_sign], "CRL Sign"),
+        ] {
+            let cert = try_sign_csr(csr_with(exts), crate::CaRights::Allow).unwrap();
+            assert_eq!(
+                extension_values(&cert, "Basic Constraints"),
+                ["critical CA:FALSE"]
+            );
+            assert_eq!(extension_values(&cert, "Key Usage"), [key_usage]);
         }
     }
 
@@ -1215,7 +1289,8 @@ mod tests {
             vec![&request, &utf8_password],
             vec![&ia5_password, &request],
         ] {
-            let cert = try_sign_csr(csr_with_attributes(&attributes)).unwrap();
+            let cert =
+                try_sign_csr(csr_with_attributes(&attributes), crate::CaRights::Deny).unwrap();
             let key_usage = extension_values(&cert, "Key Usage");
             assert_eq!(key_usage, ["Digital Signature"], "{attributes:02x?}");
         }
@@ -1225,7 +1300,7 @@ mod tests {
             csr_with_attributes(&[&utf8_password]),
             csr_with_attributes(&[&attribute(EXT_REQ, &[&empty])]),
         ] {
-            let cert = try_sign_csr(csr).unwrap();
+            let cert = try_sign_csr(csr, crate::CaRights::Deny).unwrap();
             let usage = extension_values(&cert, "Extended Key Usage");
             assert_eq!(usage, ["critical TLS Web Client Authentication"]);
         }
@@ -1268,7 +1343,7 @@ mod tests {
                 "not valid DER",
             ),
         ] {
-            match try_sign_csr(csr_with_attributes(&attributes)) {
+            match try_sign_csr(csr_with_attributes(&attributes), crate::CaRights::Deny) {
                 Ok(cert) => panic!("no error '{expected}', got: {}", cert_text(&cert)),
                 Err(err) => assert!(err.to_string().contains(expected), "{expected}: {err:#}"),
             }
@@ -1277,7 +1352,11 @@ mod tests {
 
     #[test]
     fn rejects_csr_with_indefinite_length() {
-        let err = try_sign_csr(encode_csr(b"\x30\x80\x00\x00", b"\xa0\x00")).unwrap_err();
+        let err = try_sign_csr(
+            encode_csr(b"\x30\x80\x00\x00", b"\xa0\x00"),
+            crate::CaRights::Deny,
+        )
+        .unwrap_err();
         assert_eq!(err.to_string(), "CSR is not valid DER");
     }
 
