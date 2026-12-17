@@ -103,7 +103,6 @@ fn default_key_usage() -> Result<openssl::x509::X509Extension, openssl::error::E
         .critical()
         .digital_signature()
         .non_repudiation()
-        .key_encipherment()
         .build()
 }
 
@@ -629,10 +628,7 @@ mod tests {
         );
         for (name, value) in [
             ("Basic Constraints", "critical CA:FALSE"),
-            (
-                "Key Usage",
-                "critical Digital Signature, Non Repudiation, Key Encipherment",
-            ),
+            ("Key Usage", "critical Digital Signature, Non Repudiation"),
             (
                 "Extended Key Usage",
                 "critical TLS Web Client Authentication",
@@ -1089,7 +1085,7 @@ mod tests {
         assert!(!text.contains("pathlen"), "{text}");
         assert!(text.contains("TLS Web Client Authentication"), "{text}");
         assert!(
-            text.contains("Digital Signature, Non Repudiation, Key Encipherment"),
+            text.contains("Digital Signature, Non Repudiation\n"),
             "{text}"
         );
     }
@@ -1110,7 +1106,7 @@ mod tests {
     #[test]
     fn adds_defaults_for_missing_extensions() {
         const CA_FALSE: &str = "critical CA:FALSE";
-        const KEY_USAGE: &str = "critical Digital Signature, Non Repudiation, Key Encipherment";
+        const KEY_USAGE: &str = "critical Digital Signature, Non Repudiation";
         const CLIENT_AUTH: &str = "critical TLS Web Client Authentication";
 
         // name and value in the CSR; basic constraints, key usage and extended
