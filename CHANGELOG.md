@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] Q4 2026
+- `Crypto::create_cert`: use a random serial number; every certificate had the serial number 1 before
+
 ## [0.5.1] Q4 2026
 - updated dependencies and removed the unused ones (`der`, `der-parser`, `openssl-sys`)
 - return an error for a CSR with the extended key usage `anyExtendedKeyUsage` or `OCSPSigning`; the first one caused a panic before
