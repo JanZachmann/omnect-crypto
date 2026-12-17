@@ -88,6 +88,10 @@ impl Crypto {
                     let parsed_ext = ext.parsed_extension();
                     match parsed_ext {
                         ParsedExtension::SubjectAlternativeName(san) => {
+                            anyhow::ensure!(
+                                !san.general_names.is_empty(),
+                                "CSR has an empty subject alternative name extension"
+                            );
                             let ext_ctx = cert_builder.x509v3_context(Some(ca_cert), None);
                             let mut san_ext =
                                 &mut openssl::x509::extension::SubjectAlternativeName::new();
@@ -126,10 +130,10 @@ impl Crypto {
                                             );
                                         }
                                     }
-                                    // The parser reports an undecodable entry only here, not as a parse error.
+                                    // The parser reports an undecodable name as `Invalid`.
                                     x509_parser::prelude::GeneralName::Invalid(tag, _) => {
                                         anyhow::bail!(
-                                            "CSR has an invalid entry in the subject alternative name: tag {}",
+                                            "CSR has an invalid entry in the subject alternative name: GeneralName type {}",
                                             tag.0
                                         );
                                     }
@@ -146,6 +150,11 @@ impl Crypto {
                             cert_builder.append_extension(san_ext)?;
                         }
                         ParsedExtension::KeyUsage(ku) => {
+                            // RFC 5280 defines 9 usage bits.
+                            anyhow::ensure!(
+                                ku.flags & 0x1ff != 0,
+                                "CSR has a key usage extension without a known usage"
+                            );
                             let mut out = &mut openssl::x509::extension::KeyUsage::new();
                             if ext.critical {
                                 out = out.critical();
@@ -177,10 +186,7 @@ impl Crypto {
                             if ku.non_repudiation() {
                                 out = out.non_repudiation();
                             }
-                            let ku_ext = out
-                                .build()
-                                .context("CSR has a key usage extension without a known usage")?;
-                            cert_builder.append_extension(ku_ext)?;
+                            cert_builder.append_extension(out.build()?)?;
                         }
                         ParsedExtension::BasicConstraints(bc) => {
                             let mut out = &mut openssl::x509::extension::BasicConstraints::new();
@@ -287,15 +293,14 @@ impl Crypto {
 
         match csr {
             Some(csr) => {
-                // Copy extensions from CSR if present
-                match csr.extensions() {
-                    Ok(extensions) if !extensions.is_empty() => {
-                        self.copy_extensions(&extensions, &mut cert_builder, ca_cert)?;
-                    }
-                    res => {
-                        debug!("No extensions from CSR, use the defaults: {:?}", res.err());
-                        self.default_extensions(&mut cert_builder)?;
-                    }
+                let extensions = csr
+                    .extensions()
+                    .context("CSR has extensions that cannot be parsed")?;
+                if extensions.is_empty() {
+                    debug!("No extensions from CSR, use the defaults");
+                    self.default_extensions(&mut cert_builder)?;
+                } else {
+                    self.copy_extensions(&extensions, &mut cert_builder, ca_cert)?;
                 }
             }
             None => {
@@ -535,6 +540,12 @@ mod tests {
         .unwrap()
     }
 
+    fn test_ca() -> crate::Crypto {
+        let ca_key = std::fs::read("test-data/root-ca.key").unwrap();
+        let ca_cert = std::fs::read("test-data/root-ca.crt").unwrap();
+        crate::Crypto::new(&ca_key, &ca_cert).unwrap()
+    }
+
     fn sign_csr_with(exts: Vec<openssl::x509::X509Extension>) -> openssl::x509::X509 {
         try_sign_csr_with(exts).unwrap()
     }
@@ -558,10 +569,7 @@ mod tests {
             .unwrap();
         let csr = csr_builder.build();
 
-        let ca_key = std::fs::read("test-data/root-ca.key").unwrap();
-        let ca_cert = std::fs::read("test-data/root-ca.crt").unwrap();
-        let crypto = crate::Crypto::new(&ca_key, &ca_cert).unwrap();
-        crypto.create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1)
+        test_ca().create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1)
     }
 
     fn cert_text(cert: &openssl::x509::X509) -> String {
@@ -593,6 +601,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_broken_extension_list() {
+        let csr = std::fs::read("test-data/intermediate-ca.csr").unwrap();
+        let csr = openssl::x509::X509Req::from_pem(&csr).unwrap();
+        let mut der = csr.to_der().unwrap();
+        // The SEQUENCE tag of the first extension is 2 bytes before its OID (2.5.29.x).
+        let oid = der
+            .windows(4)
+            .position(|bytes| bytes == b"\x06\x03\x55\x1d")
+            .unwrap();
+        assert_eq!(der[oid - 2], 0x30);
+        der[oid - 2] = 0x04;
+        let csr = openssl::x509::X509Req::from_der(&der).unwrap();
+
+        match test_ca().create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1) {
+            Ok(cert) => panic!("no error, got: {}", cert_text(&cert)),
+            Err(err) => assert_eq!(err.to_string(), "CSR has extensions that cannot be parsed"),
+        }
+    }
+
+    #[test]
     fn skips_unsupported_extension() {
         let text = cert_text(&sign_csr_with(vec![
             extension("1.2.3.4", b"\x04\x01\x00"),
@@ -616,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_key_usages() {
+    fn rejects_empty_extensions() {
         assert_rejected(
             extension("keyUsage", b"\x03\x01\x00"),
             "key usage extension without a known usage",
@@ -624,6 +652,10 @@ mod tests {
         assert_rejected(
             extension("extendedKeyUsage", b"\x30\x00"),
             "empty extended key usage",
+        );
+        assert_rejected(
+            extension("subjectAltName", b"\x30\x00"),
+            "empty subject alternative name",
         );
     }
 
