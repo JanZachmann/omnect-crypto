@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.5.1] Q4 2026
 - updated dependencies and removed the unused ones (`der`, `der-parser`, `openssl-sys`)
-- fixed signing a CSR with the extended key usages `anyExtendedKeyUsage` or `OCSPSigning`
+- return an error for a CSR with the extended key usage `anyExtendedKeyUsage` or `OCSPSigning`; the first one caused a panic before
 - a CSR without extensions now gets the default extensions
 - `Crypto::new`: return an error if the input has no CA certificate
 - omit the subject alternative name if the CSR has no supported name in it

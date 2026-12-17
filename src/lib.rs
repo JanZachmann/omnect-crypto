@@ -194,6 +194,10 @@ impl Crypto {
                             cert_builder.append_extension(out.build()?)?;
                         }
                         ParsedExtension::ExtendedKeyUsage(eku) => {
+                            anyhow::ensure!(
+                                !eku.ocsp_signing && !eku.any,
+                                "CSR requests a forbidden extended key usage (OCSPSigning or anyExtendedKeyUsage)"
+                            );
                             let mut out = &mut openssl::x509::extension::ExtendedKeyUsage::new();
                             if ext.critical {
                                 out = out.critical();
@@ -207,17 +211,11 @@ impl Crypto {
                             if eku.email_protection {
                                 out = out.email_protection();
                             }
-                            if eku.ocsp_signing {
-                                out = out.other("OCSPSigning");
-                            }
                             if eku.server_auth {
                                 out = out.server_auth();
                             }
                             if eku.time_stamping {
                                 out = out.time_stamping();
-                            }
-                            if eku.any {
-                                out = out.other("anyExtendedKeyUsage");
                             }
                             cert_builder.append_extension(out.build()?)?;
                         }
@@ -526,6 +524,12 @@ mod tests {
     }
 
     fn sign_csr_with(exts: Vec<openssl::x509::X509Extension>) -> openssl::x509::X509 {
+        try_sign_csr_with(exts).unwrap()
+    }
+
+    fn try_sign_csr_with(
+        exts: Vec<openssl::x509::X509Extension>,
+    ) -> anyhow::Result<openssl::x509::X509> {
         let key = openssl::rsa::Rsa::generate(2048).unwrap();
         let key = openssl::pkey::PKey::from_rsa(key).unwrap();
         let mut csr_builder = openssl::x509::X509Req::builder().unwrap();
@@ -545,9 +549,7 @@ mod tests {
         let ca_key = std::fs::read("test-data/root-ca.key").unwrap();
         let ca_cert = std::fs::read("test-data/root-ca.crt").unwrap();
         let crypto = crate::Crypto::new(&ca_key, &ca_cert).unwrap();
-        crypto
-            .create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1)
-            .unwrap()
+        crypto.create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1)
     }
 
     fn cert_text(cert: &openssl::x509::X509) -> String {
@@ -573,17 +575,19 @@ mod tests {
     }
 
     #[test]
-    fn copies_ocsp_signing_and_any_extended_key_usage() {
-        let eku = openssl::x509::extension::ExtendedKeyUsage::new()
-            .other("OCSPSigning")
-            .other("anyExtendedKeyUsage")
-            .build()
-            .unwrap();
-        let text = cert_text(&sign_csr_with(vec![eku]));
-        assert!(
-            text.contains("OCSP Signing, Any Extended Key Usage"),
-            "{text}"
-        );
+    fn rejects_ocsp_signing_and_any_extended_key_usage() {
+        for usage in ["OCSPSigning", "anyExtendedKeyUsage"] {
+            let eku = openssl::x509::extension::ExtendedKeyUsage::new()
+                .client_auth()
+                .other(usage)
+                .build()
+                .unwrap();
+            let err = try_sign_csr_with(vec![eku]).err().unwrap();
+            assert!(
+                err.to_string().contains("forbidden extended key usage"),
+                "{usage}: {err}"
+            );
+        }
     }
 
     #[test]
