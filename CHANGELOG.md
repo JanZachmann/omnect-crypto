@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] Q4 2026
+- return an error for a CSR with an extension that cannot be parsed; the certificate was issued without this extension or with the default extensions before
+- return an error for a CSR with an undecodable name or an IP address of invalid length in the subject alternative name
+- return an error for a CSR with an empty key usage, extended key usage or subject alternative name
+
 ## [0.5.1] Q4 2026
 - updated dependencies and removed the unused ones (`der`, `der-parser`, `openssl-sys`)
 - return an error for a CSR with the extended key usage `anyExtendedKeyUsage` or `OCSPSigning`; the first one caused a panic before
