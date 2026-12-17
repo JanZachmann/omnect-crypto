@@ -86,18 +86,8 @@ impl Crypto {
                     debug!("Extension OID: {}", ext.oid);
                     debug!("  Critical: {}", ext.critical);
                     let parsed_ext = ext.parsed_extension();
-                    if parsed_ext.unsupported() || parsed_ext.error().is_some() {
-                        continue;
-                    }
                     match parsed_ext {
                         ParsedExtension::SubjectAlternativeName(san) => {
-                            // The parser reports an undecodable entry only as `Invalid`, not as a parse error.
-                            if san.general_names.iter().any(|name| {
-                                matches!(name, x509_parser::prelude::GeneralName::Invalid(..))
-                            }) {
-                                debug!("SAN has an invalid entry: {:?}", san);
-                                continue;
-                            }
                             let ext_ctx = cert_builder.x509v3_context(Some(ca_cert), None);
                             let mut san_ext =
                                 &mut openssl::x509::extension::SubjectAlternativeName::new();
@@ -130,8 +120,18 @@ impl Crypto {
                                             san_ext.ip(&ipv6.to_string());
                                             has_names = true;
                                         } else {
-                                            debug!("invalid IP address encoded {:?}", ip);
+                                            anyhow::bail!(
+                                                "CSR has an invalid entry in the subject alternative name: IP address with {} bytes",
+                                                ip.len()
+                                            );
                                         }
+                                    }
+                                    // The parser reports an undecodable entry only here, not as a parse error.
+                                    x509_parser::prelude::GeneralName::Invalid(tag, _) => {
+                                        anyhow::bail!(
+                                            "CSR has an invalid entry in the subject alternative name: tag {}",
+                                            tag.0
+                                        );
                                     }
                                     _ => {
                                         debug!("SAN type not supported: {:?}", item)
@@ -177,7 +177,10 @@ impl Crypto {
                             if ku.non_repudiation() {
                                 out = out.non_repudiation();
                             }
-                            cert_builder.append_extension(out.build()?)?;
+                            let ku_ext = out
+                                .build()
+                                .context("CSR has a key usage extension without a known usage")?;
+                            cert_builder.append_extension(ku_ext)?;
                         }
                         ParsedExtension::BasicConstraints(bc) => {
                             let mut out = &mut openssl::x509::extension::BasicConstraints::new();
@@ -197,6 +200,15 @@ impl Crypto {
                             anyhow::ensure!(
                                 !eku.ocsp_signing && !eku.any,
                                 "CSR requests a forbidden extended key usage (OCSPSigning or anyExtendedKeyUsage)"
+                            );
+                            anyhow::ensure!(
+                                eku.client_auth
+                                    || eku.code_signing
+                                    || eku.email_protection
+                                    || eku.server_auth
+                                    || eku.time_stamping
+                                    || !eku.other.is_empty(),
+                                "CSR has an empty extended key usage extension"
                             );
                             let mut out = &mut openssl::x509::extension::ExtendedKeyUsage::new();
                             if ext.critical {
@@ -224,15 +236,15 @@ impl Crypto {
                             continue;
                         }
                         ParsedExtension::ParseError { error } => {
-                            debug!("error in parsing extension: {:?}", error);
-                            continue;
+                            anyhow::bail!(
+                                "CSR has an extension {} that cannot be parsed: {error}",
+                                ext.oid
+                            );
                         }
                         _ => {} // ignore extension
                     }
                 }
-                _ => {
-                    debug!("x509 extension parsing failed: {:?}", res);
-                }
+                Err(err) => anyhow::bail!("CSR has an extension that cannot be parsed: {err}"),
             }
         }
         Ok(())
@@ -556,22 +568,70 @@ mod tests {
         String::from_utf8(cert.to_text().unwrap()).unwrap()
     }
 
+    fn assert_rejected(ext: openssl::x509::X509Extension, expected: &str) {
+        match try_sign_csr_with(vec![ext]) {
+            Ok(cert) => panic!("no error '{expected}', got: {}", cert_text(&cert)),
+            Err(err) => assert!(err.to_string().contains(expected), "{expected}: {err:#}"),
+        }
+    }
+
     #[test]
-    fn drops_san_with_invalid_entry() {
-        // SAN with the entries DNS:ok.de and a dNSName with the invalid UTF-8 byte 0xff
-        let san = extension("subjectAltName", b"\x30\x0a\x82\x05ok.de\x82\x01\xff");
-        let text = cert_text(&sign_csr_with(vec![san]));
-        assert!(!text.contains("Subject Alternative Name"), "{text}");
+    fn rejects_extensions_that_cannot_be_parsed() {
+        // An OCTET STRING is not valid content for any of these extensions.
+        for (name, oid) in [
+            ("keyUsage", "2.5.29.15"),
+            ("subjectAltName", "2.5.29.17"),
+            ("basicConstraints", "2.5.29.19"),
+            ("certificatePolicies", "2.5.29.32"),
+            ("extendedKeyUsage", "2.5.29.37"),
+        ] {
+            assert_rejected(
+                extension(name, b"\x04\x01\x00"),
+                &format!("extension {oid} that cannot be parsed"),
+            );
+        }
+    }
+
+    #[test]
+    fn skips_unsupported_extension() {
+        let text = cert_text(&sign_csr_with(vec![
+            extension("1.2.3.4", b"\x04\x01\x00"),
+            extension("keyUsage", b"\x03\x02\x07\x80"),
+        ]));
+        assert!(!text.contains("1.2.3.4"), "{text}");
+        assert!(text.contains("Digital Signature"), "{text}");
+    }
+
+    #[test]
+    fn rejects_san_with_invalid_entry() {
+        // each SAN has the valid entry DNS:ok.de first
+        let invalid_utf8 = extension("subjectAltName", b"\x30\x0a\x82\x05ok.de\x82\x01\xff");
+        let ip_with_5_bytes = extension(
+            "subjectAltName",
+            b"\x30\x0e\x82\x05ok.de\x87\x05\x01\x02\x03\x04\x05",
+        );
+        for san in [invalid_utf8, ip_with_5_bytes] {
+            assert_rejected(san, "invalid entry in the subject alternative name");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_key_usages() {
+        assert_rejected(
+            extension("keyUsage", b"\x03\x01\x00"),
+            "key usage extension without a known usage",
+        );
+        assert_rejected(
+            extension("extendedKeyUsage", b"\x30\x00"),
+            "empty extended key usage",
+        );
     }
 
     #[test]
     fn drops_san_without_supported_names() {
         let uri = extension("subjectAltName", b"\x30\x05\x86\x03a:b");
-        let ip_with_5_bytes = extension("subjectAltName", b"\x30\x07\x87\x05\x01\x02\x03\x04\x05");
-        for san in [uri, ip_with_5_bytes] {
-            let text = cert_text(&sign_csr_with(vec![san]));
-            assert!(!text.contains("Subject Alternative Name"), "{text}");
-        }
+        let text = cert_text(&sign_csr_with(vec![uri]));
+        assert!(!text.contains("Subject Alternative Name"), "{text}");
     }
 
     #[test]
