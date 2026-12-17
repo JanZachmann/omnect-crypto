@@ -4,7 +4,7 @@ use log::debug;
 use std::io::Cursor;
 use std::sync::Once;
 use x509_parser::asn1_rs::{oid, Any, DerParser, Error, Oid, Sequence, SequenceIterator, Set};
-use x509_parser::extensions::ParsedExtension;
+use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::oid_registry::OID_PKCS9_EXTENSION_REQUEST;
 use x509_parser::prelude::FromDer;
 
@@ -194,18 +194,17 @@ impl Crypto {
                                 san_ext = san_ext.critical();
                             }
 
-                            let mut has_names = false;
                             for item in san.general_names.iter() {
-                                match item {
-                                    x509_parser::prelude::GeneralName::DNSName(name) => {
+                                let unsupported = match item {
+                                    GeneralName::DNSName(name) => {
                                         anyhow::ensure!(
                                             is_valid_dns_name(name),
                                             "CSR has an invalid entry in the subject alternative name: DNS name {name:?}"
                                         );
                                         san_ext.dns(name);
-                                        has_names = true;
+                                        continue;
                                     }
-                                    x509_parser::prelude::GeneralName::IPAddress(ip) => {
+                                    GeneralName::IPAddress(ip) => {
                                         if ip.len() == 4 {
                                             // ipv4
                                             // ip is in network byte order (bit endian)
@@ -213,7 +212,6 @@ impl Crypto {
                                             let addr = rdr.read_u32::<BigEndian>().unwrap();
                                             let ipv4 = std::net::Ipv4Addr::from(addr);
                                             san_ext.ip(&ipv4.to_string());
-                                            has_names = true;
                                         } else if ip.len() == 16 {
                                             // ipv6
                                             // ip is in network byte order (bit endian)
@@ -221,33 +219,38 @@ impl Crypto {
                                             let addr = rdr.read_u128::<BigEndian>().unwrap();
                                             let ipv6 = std::net::Ipv6Addr::from(addr);
                                             san_ext.ip(&ipv6.to_string());
-                                            has_names = true;
                                         } else {
                                             anyhow::bail!(
                                                 "CSR has an invalid entry in the subject alternative name: IP address with {} bytes",
                                                 ip.len()
                                             );
                                         }
+                                        continue;
                                     }
                                     // The parser reports an undecodable name as `Invalid`.
-                                    x509_parser::prelude::GeneralName::Invalid(tag, _) => {
+                                    GeneralName::Invalid(tag, _) => {
                                         anyhow::bail!(
                                             "CSR has an invalid entry in the subject alternative name: GeneralName type {}",
                                             tag.0
                                         );
                                     }
-                                    _ => {
-                                        debug!("SAN type not supported: {:?}", item)
+                                    GeneralName::OtherName(oid, _) => {
+                                        format!("otherName {}", oid_to_string(oid))
                                     }
-                                }
-                            }
-                            if !has_names {
-                                anyhow::ensure!(
-                                    !ext.critical,
-                                    "CSR has a critical subject alternative name without a supported name"
+                                    GeneralName::RFC822Name(name) => {
+                                        format!("rfc822Name {name:?}")
+                                    }
+                                    GeneralName::X400Address(_) => "x400Address".to_string(),
+                                    GeneralName::DirectoryName(_) => "directoryName".to_string(),
+                                    GeneralName::EDIPartyName(_) => "ediPartyName".to_string(),
+                                    GeneralName::URI(uri) => format!("URI {uri:?}"),
+                                    GeneralName::RegisteredID(oid) => {
+                                        format!("registeredID {}", oid_to_string(oid))
+                                    }
+                                };
+                                anyhow::bail!(
+                                    "CSR has an unsupported entry in the subject alternative name: {unsupported}"
                                 );
-                                debug!("SAN has no supported name: {:?}", san);
-                                continue;
                             }
                             let san_ext = san_ext.build(&ext_ctx)?;
                             cert_builder.append_extension(san_ext)?;
@@ -934,18 +937,30 @@ mod tests {
     }
 
     #[test]
-    fn drops_san_without_supported_names() {
-        let uri = extension("subjectAltName", b"\x30\x05\x86\x03a:b");
-        let text = cert_text(&sign_csr_with(vec![uri]));
-        assert!(!text.contains("Subject Alternative Name"), "{text}");
-    }
-
-    #[test]
-    fn rejects_critical_san_without_supported_names() {
-        assert_rejected(
-            critical_extension("subjectAltName", b"\x30\x05\x86\x03a:b"),
-            "critical subject alternative name without a supported name",
-        );
+    fn rejects_san_with_unsupported_entry() {
+        let entries: [(&[u8], &str); 8] = [
+            // the value is UTF8String:a
+            (
+                b"\xa0\x0a\x06\x03\x88\x37\x01\xa0\x03\x0c\x01a",
+                "otherName 2.999.1",
+            ),
+            (b"\x81\x03a@b", "rfc822Name \"a@b\""),
+            (b"\xa3\x00", "x400Address"),
+            (b"\xa4\x02\x30\x00", "directoryName"),
+            (b"\xa5\x00", "ediPartyName"),
+            (b"\x86\x03a:b", "URI \"a:b\""),
+            (b"\x86\x03a\nb", "URI \"a\\nb\""),
+            (b"\x88\x03\x88\x37\x01", "registeredID 2.999.1"),
+        ];
+        for (entry, name) in entries {
+            let expected = format!("unsupported entry in the subject alternative name: {name}");
+            for dns_name in [&b""[..], b"\x82\x05ok.de"] {
+                let names = [dns_name, entry].concat();
+                let san = [&[0x30, names.len() as u8], &names[..]].concat();
+                assert_rejected(extension("subjectAltName", &san), &expected);
+                assert_rejected(critical_extension("subjectAltName", &san), &expected);
+            }
+        }
     }
 
     #[test]
@@ -1049,7 +1064,7 @@ mod tests {
 
         // name and value in the CSR; basic constraints, key usage and extended
         // key usage in the certificate
-        let exts: [(&str, &[u8], [&str; 3]); 7] = [
+        let exts: [(&str, &[u8], [&str; 3]); 6] = [
             (
                 "extendedKeyUsage",
                 b"\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x02",
@@ -1074,12 +1089,6 @@ mod tests {
             (
                 "subjectAltName",
                 b"\x30\x07\x82\x05ok.de",
-                [CA_FALSE, KEY_USAGE, CLIENT_AUTH],
-            ),
-            // URI:a:b, which is not copied
-            (
-                "subjectAltName",
-                b"\x30\x05\x86\x03a:b",
                 [CA_FALSE, KEY_USAGE, CLIENT_AUTH],
             ),
             (
