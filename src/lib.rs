@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use byteorder::{BigEndian, ReadBytesExt};
 use log::debug;
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::sync::Once;
 use x509_parser::asn1_rs::{oid, Any, DerParser, Error, Oid, Sequence, SequenceIterator, Set};
@@ -158,6 +159,7 @@ impl Crypto {
     /// Copies the supported extensions of a CSR. If it does not request a CA
     /// certificate, missing basic constraints get the default, and so do key
     /// usage and extended key usage if the CSR has neither of them.
+    /// An extension that occurs more than once is an error.
     ///
     /// The caller must reject a CSR with more than one extension request:
     /// `X509Req::extensions` returns the extensions of only one.
@@ -172,6 +174,7 @@ impl Crypto {
         let mut has_extended_key_usage = false;
         let mut is_ca = false;
         let mut key_cert_sign = false;
+        let mut seen_oids = HashSet::new();
         for ext in extensions.iter() {
             let ext_der = ext.to_der()?;
             debug!("{:x?}", ext_der);
@@ -180,6 +183,12 @@ impl Crypto {
                 Ok((_rem, ext)) => {
                     debug!("Extension OID: {}", ext.oid);
                     debug!("  Critical: {}", ext.critical);
+                    // RFC 5280 allows each extension only once.
+                    anyhow::ensure!(
+                        seen_oids.insert(ext.oid.as_bytes().to_vec()),
+                        "CSR has the extension {} more than once",
+                        oid_to_string(&ext.oid)
+                    );
                     let parsed_ext = ext.parsed_extension();
                     match parsed_ext {
                         ParsedExtension::SubjectAlternativeName(san) => {
@@ -257,7 +266,7 @@ impl Crypto {
                         }
                         ParsedExtension::KeyUsage(ku) => {
                             has_key_usage = true;
-                            key_cert_sign |= ku.key_cert_sign();
+                            key_cert_sign = ku.key_cert_sign();
                             // RFC 5280 defines 9 usage bits.
                             anyhow::ensure!(
                                 ku.flags & 0x1ff != 0,
@@ -298,7 +307,7 @@ impl Crypto {
                         }
                         ParsedExtension::BasicConstraints(bc) => {
                             has_basic_constraints = true;
-                            is_ca |= bc.ca;
+                            is_ca = bc.ca;
                             let mut out = &mut openssl::x509::extension::BasicConstraints::new();
                             if ext.critical {
                                 out = out.critical();
@@ -807,6 +816,48 @@ mod tests {
         match test_ca().create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1) {
             Ok(cert) => panic!("no error, got: {}", cert_text(&cert)),
             Err(err) => assert_eq!(err.to_string(), "CSR has extensions that cannot be parsed"),
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_extensions() {
+        let key_usage = || extension("keyUsage", b"\x03\x02\x07\x80");
+        let san = |name| san_with_dns_names(&[name]);
+        let client_auth = || {
+            extension(
+                "extendedKeyUsage",
+                b"\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x02",
+            )
+        };
+        let ca = critical_extension("basicConstraints", b"\x30\x03\x01\x01\xff");
+        let no_ca = critical_extension("basicConstraints", b"\x30\x00");
+        let key_id = || extension("subjectKeyIdentifier", b"\x04\x01\x00");
+        let unknown = |der| extension("2.999.1", der);
+
+        for (exts, oid) in [
+            (vec![key_usage(), key_usage()], "2.5.29.15"),
+            (
+                vec![
+                    key_usage(),
+                    critical_extension("keyUsage", b"\x03\x02\x05\x20"),
+                ],
+                "2.5.29.15",
+            ),
+            (vec![key_usage(), client_auth(), key_usage()], "2.5.29.15"),
+            (vec![san("a.de"), san("b.de")], "2.5.29.17"),
+            (vec![client_auth(), client_auth()], "2.5.29.37"),
+            (vec![ca, no_ca], "2.5.29.19"),
+            (vec![key_id(), key_id()], "2.5.29.14"),
+            (
+                vec![unknown(b"\x04\x01\x00"), unknown(b"\x04\x01\x01")],
+                "2.999.1",
+            ),
+        ] {
+            let expected = format!("CSR has the extension {oid} more than once");
+            match try_sign_csr_with(exts) {
+                Ok(cert) => panic!("no error '{expected}', got: {}", cert_text(&cert)),
+                Err(err) => assert_eq!(err.to_string(), expected),
+            }
         }
     }
 
