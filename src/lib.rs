@@ -197,6 +197,10 @@ impl Crypto {
                                 }
                             }
                             if !has_names {
+                                anyhow::ensure!(
+                                    !ext.critical,
+                                    "CSR has a critical subject alternative name without a supported name"
+                                );
                                 debug!("SAN has no supported name: {:?}", san);
                                 continue;
                             }
@@ -299,17 +303,20 @@ impl Crypto {
                             }
                             cert_builder.append_extension(out.build()?)?;
                         }
-                        ParsedExtension::UnsupportedExtension { oid } => {
-                            debug!("unsupported extension: {:?}", oid);
-                            continue;
-                        }
                         ParsedExtension::ParseError { error } => {
                             anyhow::bail!(
                                 "CSR has an extension {} that cannot be parsed: {error}",
                                 ext.oid
                             );
                         }
-                        _ => {} // ignore extension
+                        _ => {
+                            anyhow::ensure!(
+                                !ext.critical,
+                                "CSR has a critical extension {} that is not supported",
+                                oid_to_string(&ext.oid)
+                            );
+                            debug!("ignore extension: {}", oid_to_string(&ext.oid));
+                        }
                     }
                 }
                 Err(err) => anyhow::bail!("CSR has an extension that cannot be parsed: {err}"),
@@ -607,9 +614,17 @@ mod tests {
     }
 
     fn extension(name: &str, der: &[u8]) -> openssl::x509::X509Extension {
+        build_extension(name, false, der)
+    }
+
+    fn critical_extension(name: &str, der: &[u8]) -> openssl::x509::X509Extension {
+        build_extension(name, true, der)
+    }
+
+    fn build_extension(name: &str, critical: bool, der: &[u8]) -> openssl::x509::X509Extension {
         openssl::x509::X509Extension::new_from_der(
             &openssl::asn1::Asn1Object::from_str(name).unwrap(),
-            false,
+            critical,
             &openssl::asn1::Asn1OctetString::new_from_bytes(der).unwrap(),
         )
         .unwrap()
@@ -703,6 +718,27 @@ mod tests {
         ]));
         assert!(!text.contains("1.2.3.4"), "{text}");
         assert!(text.contains("Digital Signature"), "{text}");
+    }
+
+    #[test]
+    fn rejects_critical_extensions_that_are_not_copied() {
+        let exts: [(&str, &[u8], &str); 4] = [
+            ("1.2.3.4", b"\x04\x01\x00", "1.2.3.4"),
+            ("2.999.1", b"\x04\x01\x00", "2.999.1"),
+            ("subjectKeyIdentifier", b"\x04\x01\x00", "2.5.29.14"),
+            // permitted subtree DNS:a.de
+            (
+                "nameConstraints",
+                b"\x30\x0a\xa0\x08\x30\x06\x82\x04a.de",
+                "2.5.29.30",
+            ),
+        ];
+        for (name, der, oid) in exts {
+            assert_rejected(
+                critical_extension(name, der),
+                &format!("critical extension {oid} that is not supported"),
+            );
+        }
     }
 
     #[test]
@@ -805,6 +841,23 @@ mod tests {
         let uri = extension("subjectAltName", b"\x30\x05\x86\x03a:b");
         let text = cert_text(&sign_csr_with(vec![uri]));
         assert!(!text.contains("Subject Alternative Name"), "{text}");
+    }
+
+    #[test]
+    fn rejects_critical_san_without_supported_names() {
+        assert_rejected(
+            critical_extension("subjectAltName", b"\x30\x05\x86\x03a:b"),
+            "critical subject alternative name without a supported name",
+        );
+    }
+
+    #[test]
+    fn copies_critical_san() {
+        let san = critical_extension("subjectAltName", b"\x30\x07\x82\x05ok.de");
+        let text = cert_text(&sign_csr_with(vec![san]));
+        let (_, san) = text.split_once("Subject Alternative Name: ").unwrap();
+        let lines: Vec<_> = san.lines().take(2).map(str::trim).collect();
+        assert_eq!(lines, ["critical", "DNS:ok.de"], "{text}");
     }
 
     #[test]
