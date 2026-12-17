@@ -852,6 +852,15 @@ mod tests {
     }
 
     #[test]
+    fn copies_critical_san() {
+        let san = critical_extension("subjectAltName", b"\x30\x07\x82\x05ok.de");
+        let text = cert_text(&sign_csr_with(vec![san]));
+        let (_, san) = text.split_once("Subject Alternative Name: ").unwrap();
+        let lines: Vec<_> = san.lines().take(2).map(str::trim).collect();
+        assert_eq!(lines, ["critical", "DNS:ok.de"], "{text}");
+    }
+
+    #[test]
     fn rejects_ocsp_signing_and_any_extended_key_usage() {
         for usage in ["OCSPSigning", "anyExtendedKeyUsage"] {
             let eku = openssl::x509::extension::ExtendedKeyUsage::new()
