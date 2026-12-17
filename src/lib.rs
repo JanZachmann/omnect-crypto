@@ -3,6 +3,7 @@ use byteorder::{BigEndian, ReadBytesExt};
 use log::debug;
 use std::io::Cursor;
 use std::sync::Once;
+use x509_parser::asn1_rs::Oid;
 use x509_parser::extensions::ParsedExtension;
 use x509_parser::prelude::FromDer;
 
@@ -24,6 +25,26 @@ fn is_valid_dns_name(name: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
+}
+
+/// `Oid::to_string` reads the first two numbers only from the first byte, which
+/// is wrong for `2.40` and above. An OID with a number that is too large for
+/// `Oid::iter` is returned as hex bytes.
+fn oid_to_string(oid: &Oid) -> String {
+    let numbers = Oid::new_relative(oid.as_bytes().into())
+        .iter()
+        .map(|numbers| numbers.collect::<Vec<_>>());
+    match numbers.as_deref() {
+        Some([first, rest @ ..]) => {
+            // The encoding joins the first two numbers: 40 * a + b, with a <= 2.
+            let a = (first / 40).min(2);
+            let b = first - 40 * a;
+            rest.iter().fold(format!("{a}.{b}"), |text, number| {
+                format!("{text}.{number}")
+            })
+        }
+        _ => format!("{:02x?}", oid.as_bytes()),
+    }
 }
 
 #[derive(Clone)]
@@ -229,12 +250,20 @@ impl Crypto {
                                 "CSR requests a forbidden extended key usage (OCSPSigning or anyExtendedKeyUsage)"
                             );
                             anyhow::ensure!(
+                                eku.other.is_empty(),
+                                "CSR requests an unsupported extended key usage: {}",
+                                eku.other
+                                    .iter()
+                                    .map(oid_to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            );
+                            anyhow::ensure!(
                                 eku.client_auth
                                     || eku.code_signing
                                     || eku.email_protection
                                     || eku.server_auth
-                                    || eku.time_stamping
-                                    || !eku.other.is_empty(),
+                                    || eku.time_stamping,
                                 "CSR has an empty extended key usage extension"
                             );
                             let mut out = &mut openssl::x509::extension::ExtendedKeyUsage::new();
@@ -778,6 +807,35 @@ mod tests {
             assert!(
                 err.to_string().contains("forbidden extended key usage"),
                 "{usage}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_extended_key_usage() {
+        use openssl::x509::extension::ExtendedKeyUsage;
+
+        let mixed = ExtendedKeyUsage::new()
+            .client_auth()
+            .other("1.2.3.4")
+            .other("1.2.3.5")
+            .build();
+        let custom_only = ExtendedKeyUsage::new().other("2.999.1").build();
+        // 2^70 does not fit into 64 bits
+        let large_number = ExtendedKeyUsage::new()
+            .other("2.25.1180591620717411303424")
+            .build();
+        for (eku, oids) in [
+            (mixed, "1.2.3.4, 1.2.3.5"),
+            (custom_only, "2.999.1"),
+            (
+                large_number,
+                "[69, 81, 80, 80, 80, 80, 80, 80, 80, 80, 80, 00]",
+            ),
+        ] {
+            assert_rejected(
+                eku.unwrap(),
+                &format!("unsupported extended key usage: {oids}"),
             );
         }
     }
