@@ -8,6 +8,24 @@ use x509_parser::prelude::FromDer;
 
 static OPENSSL_INIT_ONCE: Once = Once::new();
 
+/// Accepts an ASCII host name, also with `*` as the complete first label.
+/// The last label must not have only digits: an IPv4 address belongs in an
+/// iPAddress entry.
+fn is_valid_dns_name(name: &str) -> bool {
+    let host = name.strip_prefix("*.").unwrap_or(name);
+    let last_label = host.rsplit('.').next().unwrap_or(host);
+    name.len() <= 253
+        && !last_label.bytes().all(|byte| byte.is_ascii_digit())
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
 #[derive(Clone)]
 pub struct Crypto {
     pub ca_key: openssl::pkey::PKey<openssl::pkey::Private>,
@@ -102,6 +120,10 @@ impl Crypto {
                             for item in san.general_names.iter() {
                                 match item {
                                     x509_parser::prelude::GeneralName::DNSName(name) => {
+                                        anyhow::ensure!(
+                                            is_valid_dns_name(name),
+                                            "CSR has an invalid entry in the subject alternative name: DNS name {name:?}"
+                                        );
                                         san_ext.dns(name);
                                         has_names = true;
                                     }
@@ -653,6 +675,72 @@ mod tests {
         for san in [invalid_utf8, ip_with_5_bytes] {
             assert_rejected(san, "invalid entry in the subject alternative name");
         }
+    }
+
+    fn san_with_dns_names(names: &[&str]) -> openssl::x509::X509Extension {
+        let mut san = openssl::x509::extension::SubjectAlternativeName::new();
+        for name in names {
+            san.dns(name);
+        }
+        let builder = openssl::x509::X509Builder::new().unwrap();
+        san.build(&builder.x509v3_context(None, None)).unwrap()
+    }
+
+    #[test]
+    fn rejects_san_with_invalid_dns_name() {
+        let long_label = format!("{}.de", "a".repeat(64));
+        let long_name = format!("{}aa", "a.".repeat(126));
+        assert_eq!(long_name.len(), 254);
+        for name in [
+            "",
+            "*",
+            "*.",
+            ".",
+            ".a.de",
+            "a..de",
+            "a.de.",
+            "a.de\0.b.de",
+            "\u{e4}.de",
+            "a b.de",
+            "a.de,IP:1.2.3.4",
+            "a_b.de",
+            "-a.de",
+            "a-.de",
+            "a*.de",
+            "a.*.de",
+            "*.*.de",
+            "192.168.0.1",
+            "123",
+            "*.1",
+            &long_label,
+            &long_name,
+        ] {
+            assert_rejected(
+                san_with_dns_names(&["ok.de", name]),
+                &format!("invalid entry in the subject alternative name: DNS name {name:?}"),
+            );
+        }
+    }
+
+    #[test]
+    fn copies_valid_dns_names() {
+        let long_label = format!("{}.de", "a".repeat(63));
+        let long_name = format!("{}a", "a.".repeat(126));
+        assert_eq!(long_name.len(), 253);
+        let names = [
+            "localhost",
+            "Sub-1.Example.de",
+            "1a.xn--4ca.de",
+            "1.example.com",
+            "example.1a",
+            "*.example.de",
+            &long_label,
+            &long_name,
+        ];
+        let cert = sign_csr_with(vec![san_with_dns_names(&names)]);
+        let sans = cert.subject_alt_names().unwrap();
+        let copied: Vec<_> = sans.iter().map(|san| san.dnsname().unwrap()).collect();
+        assert_eq!(copied, names);
     }
 
     #[test]
