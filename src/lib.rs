@@ -609,9 +609,10 @@ fn names_equal_after_normalization(
         && a.entries().zip(b.entries()).all(|(a, b)| {
             a.object().to_owned().as_slice() == b.object().to_owned().as_slice()
                 // A value that is no string, e.g. a BIT STRING, does not
-                // convert; try_cmp already compares it byte by byte.
+                // convert to UTF-8.
                 && match (a.data().to_string(), b.data().to_string()) {
                     (Ok(a), Ok(b)) => normalize(&a) == normalize(&b),
+                    (Err(_), Err(_)) => a.data().as_slice() == b.data().as_slice(),
                     _ => false,
                 }
         })
@@ -1658,7 +1659,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_subject_with_value_that_is_no_string() {
+    fn handles_value_that_is_no_string() {
         let unique_id = |cn| {
             let mut name = openssl::x509::X509NameBuilder::new().unwrap();
             name.append_entry_by_nid_with_type(
@@ -1671,6 +1672,8 @@ mod tests {
             name.build()
         };
         let ca = ca_with_subject(&unique_id("Edge CA"));
+        let subject = unique_id("Ｅｄｇｅ ＣＡ");
+        assert_rejected_subject(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])));
         let subject = unique_id("Device");
         assert!(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])).is_ok());
     }
