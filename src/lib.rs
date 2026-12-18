@@ -87,7 +87,7 @@ fn extension_request_values(csr: &[u8]) -> Result<Vec<usize>> {
 /// RSA needs 2048 bits, every other key type 128 security bits. OpenSSL
 /// rounds the security bits, so RSA keys a little smaller than 2048 bits also
 /// get 112 and a security bits limit cannot reject them.
-fn check_key_size(key: &openssl::pkey::PKeyRef<openssl::pkey::Public>) -> Result<()> {
+fn check_key_size<T: openssl::pkey::HasPublic>(key: &openssl::pkey::PKeyRef<T>) -> Result<()> {
     match key.id() {
         openssl::pkey::Id::RSA | openssl::pkey::Id::RSA_PSS => anyhow::ensure!(
             key.bits() >= 2048,
@@ -151,6 +151,7 @@ impl Crypto {
 
         let ca_key = openssl::rsa::Rsa::private_key_from_pem(ca_key)?;
         let ca_key = openssl::pkey::PKey::from_rsa(ca_key)?;
+        check_key_size(&ca_key).context("CA key is too small")?;
         let ca_cert_stack = openssl::x509::X509::stack_from_pem(ca_cert)?;
         anyhow::ensure!(!ca_cert_stack.is_empty(), "no CA certificate found");
         let verify_flags = openssl::x509::verify::X509VerifyFlags::POLICY_CHECK;
@@ -1559,6 +1560,17 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.to_string(), "no CA certificate found");
+    }
+
+    #[test]
+    fn rejects_small_ca_key() {
+        let ca_key = rsa_key(1024).private_key_to_pem_pkcs8().unwrap();
+        let ca_cert = std::fs::read("test-data/root-ca.crt").unwrap();
+        let err = crate::Crypto::new(&ca_key, &ca_cert).err().unwrap();
+        assert_eq!(
+            format!("{err:#}"),
+            "CA key is too small: RSA key has 1024 bits, the minimum is 2048"
+        );
     }
 
     fn public_key(
