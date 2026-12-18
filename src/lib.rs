@@ -154,6 +154,11 @@ impl Crypto {
         check_key_size(&ca_key).context("CA key is too small")?;
         let ca_cert_stack = openssl::x509::X509::stack_from_pem(ca_cert)?;
         anyhow::ensure!(!ca_cert_stack.is_empty(), "no CA certificate found");
+        for (i, cert) in ca_cert_stack.iter().enumerate() {
+            let key = cert.public_key()?;
+            check_key_size(&key)
+                .with_context(|| format!("CA certificate {} key is too small", i + 1))?;
+        }
         let verify_flags = openssl::x509::verify::X509VerifyFlags::POLICY_CHECK;
 
         Ok(Crypto {
@@ -1757,6 +1762,32 @@ mod tests {
         assert_eq!(
             format!("{err:#}"),
             "CA key is too small: RSA key has 1024 bits, the minimum is 2048"
+        );
+    }
+
+    fn ca_chain_error(ca_cert: &[u8]) -> String {
+        let ca_key = std::fs::read("test-data/root-ca.key").unwrap();
+        format!("{:#}", crate::Crypto::new(&ca_key, ca_cert).err().unwrap())
+    }
+
+    #[test]
+    fn rejects_small_key_in_ca_certificate() {
+        let small_root = create_cert_from_scatch(&openssl::rsa::Rsa::generate(1024).unwrap());
+        assert_eq!(
+            ca_chain_error(&small_root),
+            "CA certificate 1 key is too small: RSA key has 1024 bits, the minimum is 2048"
+        );
+    }
+
+    #[test]
+    fn rejects_small_key_in_any_ca_certificate_of_chain() {
+        let mut ca_cert = std::fs::read("test-data/intermediate-ca.crt").unwrap();
+        ca_cert.extend(create_cert_from_scatch(
+            &openssl::rsa::Rsa::generate(1024).unwrap(),
+        ));
+        assert_eq!(
+            ca_chain_error(&ca_cert),
+            "CA certificate 2 key is too small: RSA key has 1024 bits, the minimum is 2048"
         );
     }
 
