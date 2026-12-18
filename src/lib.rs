@@ -454,6 +454,22 @@ impl Crypto {
     /// Without a CSR, the certificate has the subject `cn` and never gets CA
     /// rights, also with `CaRights::Allow`. A subject that equals the subject
     /// of a CA certificate in the chain is an error.
+    ///
+    /// Two subjects are equal if OpenSSL's name compare says so, or if they
+    /// have the same attribute types in the same order and the values are
+    /// equal after a string preparation based on RFC 4518. A verifier can
+    /// still take more names as equal than this second compare does:
+    ///
+    /// - There is no full case folding. Each character is lowercased on its
+    ///   own, so e.g. `ß` and `ss` are different.
+    /// - Only the characters that RFC 4518 maps to nothing are removed, not
+    ///   every character of the Unicode category Cc or Cf.
+    /// - The values of a multi-valued RDN are compared in their order, not as
+    ///   a set.
+    /// - Letters from other scripts that look the same, e.g. Cyrillic `а` and
+    ///   Latin `a`, are different.
+    /// - A T61String is decoded as Latin-1, as OpenSSL does. A verifier that
+    ///   decodes it as UTF-8 can get another value.
     pub fn create_cert(
         &self,
         pub_key: &openssl::pkey::PKey<openssl::pkey::Public>,
