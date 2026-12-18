@@ -704,7 +704,21 @@ mod tests {
     use anyhow::Context;
     use log::debug;
 
-    fn create_cert_from_scatch(key: &openssl::rsa::Rsa<openssl::pkey::Private>) -> Vec<u8> {
+    // the DER values of extensions in a CSR
+    const OCTET_STRING: &[u8] = b"\x04\x01\x00";
+    const EMPTY_SEQUENCE: &[u8] = b"\x30\x00";
+    const CA_TRUE: &[u8] = b"\x30\x03\x01\x01\xff";
+    const DIGITAL_SIGNATURE: &[u8] = b"\x03\x02\x07\x80";
+    const KEY_CERT_SIGN: &[u8] = b"\x03\x02\x02\x04";
+    const CRL_SIGN: &[u8] = b"\x03\x02\x01\x02";
+    const CLIENT_AUTH: &[u8] = b"\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x02";
+    const SERVER_AUTH: &[u8] = b"\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x01";
+
+    fn test_key() -> openssl::rsa::Rsa<openssl::pkey::Private> {
+        openssl::rsa::Rsa::generate(2048).unwrap()
+    }
+
+    fn create_cert_from_scratch(key: &openssl::rsa::Rsa<openssl::pkey::Private>) -> Vec<u8> {
         let mut subject_name = openssl::x509::X509NameBuilder::new().unwrap();
         subject_name
             .append_entry_by_text("CN", "test_ca_cert")
@@ -765,11 +779,7 @@ mod tests {
 
     #[test]
     fn returns_valid_keys_and_certs() -> Result<(), anyhow::Error> {
-        let key = openssl::rsa::Rsa::generate(4096)?; // doesnt work in test context: .with_context(|| "Could not generate key.")?;
-        let private_key_pem = key.private_key_to_pem()?;
-        let ca_cert = create_cert_from_scatch(&key);
-
-        let crypto = super::Crypto::new(&private_key_pem, &ca_cert)?;
+        let crypto = ca_with_subject(&name(&[("CN", "test_ca_cert")]));
         let (device_cert_pem, device_key_pem) = crypto.create_cert_and_key("TestDevice", 1)?;
 
         // keys and certs need to be parseable PEM
@@ -802,9 +812,7 @@ mod tests {
 
     #[test]
     fn device_cert_passes_strict_verification() {
-        let key = openssl::rsa::Rsa::generate(2048).unwrap();
-        let ca_cert = create_cert_from_scatch(&key);
-        let mut crypto = super::Crypto::new(&key.private_key_to_pem().unwrap(), &ca_cert).unwrap();
+        let mut crypto = ca_with_subject(&name(&[("CN", "test_ca_cert")]));
         crypto.verify_flags |= openssl::x509::verify::X509VerifyFlags::X509_STRICT;
 
         // verifies the new certificate with the flags of `crypto`
@@ -826,9 +834,9 @@ mod tests {
 
     #[test]
     fn returns_valid_csr() {
-        let key = openssl::rsa::Rsa::generate(4096).unwrap();
+        let key = test_key();
         let private_key_pem = key.private_key_to_pem().unwrap();
-        let cert_pem = create_cert_from_scatch(&key);
+        let cert_pem = create_cert_from_scratch(&key);
         let crypto = super::Crypto::new(&private_key_pem, &cert_pem).unwrap();
         let csr =
             super::Crypto::create_csr_from_key_and_cert_raw(&private_key_pem, &cert_pem).unwrap();
@@ -913,7 +921,7 @@ mod tests {
     fn try_sign_csr_with(
         exts: Vec<openssl::x509::X509Extension>,
     ) -> anyhow::Result<openssl::x509::X509> {
-        try_sign_csr(csr_with(exts), crate::CaRights::Deny)
+        try_sign_csr(&test_ca(), csr_with(exts), crate::CaRights::Deny)
     }
 
     fn csr_with(exts: Vec<openssl::x509::X509Extension>) -> openssl::x509::X509Req {
@@ -927,7 +935,7 @@ mod tests {
         subject: &openssl::x509::X509NameRef,
         exts: Vec<openssl::x509::X509Extension>,
     ) -> openssl::x509::X509Req {
-        let key = openssl::rsa::Rsa::generate(2048).unwrap();
+        let key = test_key();
         let key = openssl::pkey::PKey::from_rsa(key).unwrap();
         let mut csr_builder = openssl::x509::X509Req::builder().unwrap();
         csr_builder.set_pubkey(&key).unwrap();
@@ -946,21 +954,26 @@ mod tests {
     }
 
     fn try_sign_csr(
+        ca: &crate::Crypto,
         csr: openssl::x509::X509Req,
         ca_rights: crate::CaRights,
     ) -> anyhow::Result<openssl::x509::X509> {
-        test_ca().create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1, ca_rights)
+        ca.create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1, ca_rights)
     }
 
     fn cert_text(cert: &openssl::x509::X509) -> String {
         String::from_utf8(cert.to_text().unwrap()).unwrap()
     }
 
-    fn assert_rejected(ext: openssl::x509::X509Extension, expected: &str) {
-        match try_sign_csr_with(vec![ext]) {
+    fn assert_err(result: anyhow::Result<openssl::x509::X509>, expected: &str) {
+        match result {
             Ok(cert) => panic!("no error '{expected}', got: {}", cert_text(&cert)),
             Err(err) => assert!(err.to_string().contains(expected), "{expected}: {err:#}"),
         }
+    }
+
+    fn assert_rejected(ext: openssl::x509::X509Extension, expected: &str) {
+        assert_err(try_sign_csr_with(vec![ext]), expected);
     }
 
     #[test]
@@ -974,7 +987,7 @@ mod tests {
             ("extendedKeyUsage", "2.5.29.37"),
         ] {
             assert_rejected(
-                extension(name, b"\x04\x01\x00"),
+                extension(name, OCTET_STRING),
                 &format!("extension {oid} that cannot be parsed"),
             );
         }
@@ -994,25 +1007,20 @@ mod tests {
         der[oid - 2] = 0x04;
         let csr = openssl::x509::X509Req::from_der(&der).unwrap();
 
-        match try_sign_csr(csr, crate::CaRights::Deny) {
-            Ok(cert) => panic!("no error, got: {}", cert_text(&cert)),
-            Err(err) => assert_eq!(err.to_string(), "CSR has extensions that cannot be parsed"),
-        }
+        assert_err(
+            try_sign_csr(&test_ca(), csr, crate::CaRights::Deny),
+            "CSR has extensions that cannot be parsed",
+        );
     }
 
     #[test]
     fn rejects_duplicate_extensions() {
-        let key_usage = || extension("keyUsage", b"\x03\x02\x07\x80");
+        let key_usage = || extension("keyUsage", DIGITAL_SIGNATURE);
         let san = |name| san_with_dns_names(&[name]);
-        let client_auth = || {
-            extension(
-                "extendedKeyUsage",
-                b"\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x02",
-            )
-        };
-        let ca = critical_extension("basicConstraints", b"\x30\x03\x01\x01\xff");
-        let no_ca = critical_extension("basicConstraints", b"\x30\x00");
-        let key_id = || extension("subjectKeyIdentifier", b"\x04\x01\x00");
+        let client_auth = || extension("extendedKeyUsage", CLIENT_AUTH);
+        let ca = critical_extension("basicConstraints", CA_TRUE);
+        let no_ca = critical_extension("basicConstraints", EMPTY_SEQUENCE);
+        let key_id = || extension("subjectKeyIdentifier", OCTET_STRING);
         let unknown = |der| extension("2.999.1", der);
 
         for (exts, oid) in [
@@ -1030,23 +1038,20 @@ mod tests {
             (vec![ca, no_ca], "2.5.29.19"),
             (vec![key_id(), key_id()], "2.5.29.14"),
             (
-                vec![unknown(b"\x04\x01\x00"), unknown(b"\x04\x01\x01")],
+                vec![unknown(OCTET_STRING), unknown(b"\x04\x01\x01")],
                 "2.999.1",
             ),
         ] {
             let expected = format!("CSR has the extension {oid} more than once");
-            match try_sign_csr_with(exts) {
-                Ok(cert) => panic!("no error '{expected}', got: {}", cert_text(&cert)),
-                Err(err) => assert_eq!(err.to_string(), expected),
-            }
+            assert_err(try_sign_csr_with(exts), &expected);
         }
     }
 
     #[test]
     fn skips_unsupported_extension() {
         let text = cert_text(&sign_csr_with(vec![
-            extension("1.2.3.4", b"\x04\x01\x00"),
-            extension("keyUsage", b"\x03\x02\x07\x80"),
+            extension("1.2.3.4", OCTET_STRING),
+            extension("keyUsage", DIGITAL_SIGNATURE),
         ]));
         assert!(!text.contains("1.2.3.4"), "{text}");
         assert!(text.contains("Digital Signature"), "{text}");
@@ -1055,9 +1060,9 @@ mod tests {
     #[test]
     fn rejects_critical_extensions_that_are_not_copied() {
         let exts: [(&str, &[u8], &str); 4] = [
-            ("1.2.3.4", b"\x04\x01\x00", "1.2.3.4"),
-            ("2.999.1", b"\x04\x01\x00", "2.999.1"),
-            ("subjectKeyIdentifier", b"\x04\x01\x00", "2.5.29.14"),
+            ("1.2.3.4", OCTET_STRING, "1.2.3.4"),
+            ("2.999.1", OCTET_STRING, "2.999.1"),
+            ("subjectKeyIdentifier", OCTET_STRING, "2.5.29.14"),
             // permitted subtree DNS:a.de
             (
                 "nameConstraints",
@@ -1153,17 +1158,42 @@ mod tests {
     }
 
     #[test]
+    fn copies_ip_addresses() {
+        let ips: [std::net::IpAddr; 2] = [
+            "192.168.0.1".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+        ];
+        let mut san = openssl::x509::extension::SubjectAlternativeName::new();
+        for ip in &ips {
+            san.ip(&ip.to_string());
+        }
+        let builder = openssl::x509::X509Builder::new().unwrap();
+        let san = san.build(&builder.x509v3_context(None, None)).unwrap();
+        let cert = sign_csr_with(vec![san]);
+        let sans = cert.subject_alt_names().unwrap();
+        let copied: Vec<_> = sans
+            .iter()
+            .map(|san| san.ipaddress().unwrap().to_vec())
+            .collect();
+        let expected = ips.map(|ip| match ip {
+            std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
+            std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
+        });
+        assert_eq!(copied, expected);
+    }
+
+    #[test]
     fn rejects_empty_extensions() {
         assert_rejected(
             extension("keyUsage", b"\x03\x01\x00"),
             "key usage extension without a known usage",
         );
         assert_rejected(
-            extension("extendedKeyUsage", b"\x30\x00"),
+            extension("extendedKeyUsage", EMPTY_SEQUENCE),
             "empty extended key usage",
         );
         assert_rejected(
-            extension("subjectAltName", b"\x30\x00"),
+            extension("subjectAltName", EMPTY_SEQUENCE),
             "empty subject alternative name",
         );
     }
@@ -1212,11 +1242,7 @@ mod tests {
                 .other(usage)
                 .build()
                 .unwrap();
-            let err = try_sign_csr_with(vec![eku]).err().unwrap();
-            assert!(
-                err.to_string().contains("forbidden extended key usage"),
-                "{usage}: {err}"
-            );
+            assert_rejected(eku, "forbidden extended key usage");
         }
     }
 
@@ -1287,52 +1313,68 @@ mod tests {
 
     #[test]
     fn adds_defaults_for_missing_extensions() {
-        const CA_FALSE: &str = "critical CA:FALSE";
-        const KEY_USAGE: &str = "critical Digital Signature";
-        const CLIENT_AUTH: &str = "critical TLS Web Client Authentication";
+        const DEFAULT_BASIC_CONSTRAINTS: &str = "critical CA:FALSE";
+        const DEFAULT_KEY_USAGE: &str = "critical Digital Signature";
+        const DEFAULT_EXTENDED_KEY_USAGE: &str = "critical TLS Web Client Authentication";
 
         // name and value in the CSR; basic constraints, key usage and extended
         // key usage in the certificate
         let exts: [(&str, &[u8], [&str; 3]); 7] = [
             (
                 "extendedKeyUsage",
-                b"\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x02",
-                [CA_FALSE, "", "TLS Web Client Authentication"],
+                CLIENT_AUTH,
+                [
+                    DEFAULT_BASIC_CONSTRAINTS,
+                    "",
+                    "TLS Web Client Authentication",
+                ],
             ),
             (
                 "extendedKeyUsage",
-                b"\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x01",
-                [CA_FALSE, "", "TLS Web Server Authentication"],
+                SERVER_AUTH,
+                [
+                    DEFAULT_BASIC_CONSTRAINTS,
+                    "",
+                    "TLS Web Server Authentication",
+                ],
             ),
             (
                 "keyUsage",
-                b"\x03\x02\x07\x80",
-                [CA_FALSE, "Digital Signature", ""],
+                DIGITAL_SIGNATURE,
+                [DEFAULT_BASIC_CONSTRAINTS, "Digital Signature", ""],
             ),
             (
                 "keyUsage",
                 b"\x03\x02\x05\xe0",
                 [
-                    CA_FALSE,
+                    DEFAULT_BASIC_CONSTRAINTS,
                     "Digital Signature, Non Repudiation, Key Encipherment",
                     "",
                 ],
             ),
             (
                 "basicConstraints",
-                b"\x30\x00",
-                ["CA:FALSE", KEY_USAGE, CLIENT_AUTH],
+                EMPTY_SEQUENCE,
+                ["CA:FALSE", DEFAULT_KEY_USAGE, DEFAULT_EXTENDED_KEY_USAGE],
             ),
             // DNS:ok.de
             (
                 "subjectAltName",
                 b"\x30\x07\x82\x05ok.de",
-                [CA_FALSE, KEY_USAGE, CLIENT_AUTH],
+                [
+                    DEFAULT_BASIC_CONSTRAINTS,
+                    DEFAULT_KEY_USAGE,
+                    DEFAULT_EXTENDED_KEY_USAGE,
+                ],
             ),
             (
                 "1.2.3.4",
-                b"\x04\x01\x00",
-                [CA_FALSE, KEY_USAGE, CLIENT_AUTH],
+                OCTET_STRING,
+                [
+                    DEFAULT_BASIC_CONSTRAINTS,
+                    DEFAULT_KEY_USAGE,
+                    DEFAULT_EXTENDED_KEY_USAGE,
+                ],
             ),
         ];
         for (name, der, expected) in exts {
@@ -1355,7 +1397,7 @@ mod tests {
             ),
             (vec![ca()], vec![]),
         ] {
-            let cert = try_sign_csr(csr_with(exts), crate::CaRights::Allow).unwrap();
+            let cert = try_sign_csr(&test_ca(), csr_with(exts), crate::CaRights::Allow).unwrap();
             assert_eq!(
                 extension_values(&cert, "Basic Constraints"),
                 ["critical CA:TRUE, pathlen:0"]
@@ -1367,22 +1409,22 @@ mod tests {
 
     #[test]
     fn rejects_key_cert_sign_without_ca() {
-        let key_cert_sign = || extension("keyUsage", b"\x03\x02\x02\x04");
-        let ca_false = extension("basicConstraints", b"\x30\x00");
+        let key_cert_sign = || extension("keyUsage", KEY_CERT_SIGN);
+        let ca_false = extension("basicConstraints", EMPTY_SEQUENCE);
         for exts in [vec![key_cert_sign()], vec![key_cert_sign(), ca_false]] {
-            match try_sign_csr(csr_with(exts), crate::CaRights::Allow) {
-                Ok(cert) => panic!("no error, got: {}", cert_text(&cert)),
-                Err(err) => assert!(err.to_string().contains("keyCertSign without"), "{err:#}"),
-            }
+            assert_err(
+                try_sign_csr(&test_ca(), csr_with(exts), crate::CaRights::Allow),
+                "keyCertSign without",
+            );
         }
     }
 
     #[test]
     fn rejects_ca_rights_without_permission() {
-        let ca = || critical_extension("basicConstraints", b"\x30\x03\x01\x01\xff");
-        let digital_signature = extension("keyUsage", b"\x03\x02\x07\x80");
-        let key_cert_sign = extension("keyUsage", b"\x03\x02\x02\x04");
-        let crl_sign = extension("keyUsage", b"\x03\x02\x01\x02");
+        let ca = || critical_extension("basicConstraints", CA_TRUE);
+        let digital_signature = extension("keyUsage", DIGITAL_SIGNATURE);
+        let key_cert_sign = extension("keyUsage", KEY_CERT_SIGN);
+        let crl_sign = extension("keyUsage", CRL_SIGN);
         let intermediate_csr = std::fs::read("test-data/intermediate-ca.csr").unwrap();
 
         for csr in [
@@ -1392,24 +1434,21 @@ mod tests {
             csr_with(vec![key_cert_sign]),
             csr_with(vec![crl_sign]),
         ] {
-            match try_sign_csr(csr, crate::CaRights::Deny) {
-                Ok(cert) => panic!("no error, got: {}", cert_text(&cert)),
-                Err(err) => assert!(
-                    err.to_string().contains("CSR requests CA rights"),
-                    "{err:#}"
-                ),
-            }
+            assert_err(
+                try_sign_csr(&test_ca(), csr, crate::CaRights::Deny),
+                "CSR requests CA rights",
+            );
         }
     }
 
     #[test]
     fn permission_for_ca_rights_adds_none() {
-        let crl_sign = extension("keyUsage", b"\x03\x02\x01\x02");
+        let crl_sign = extension("keyUsage", CRL_SIGN);
         for (exts, key_usage) in [
             (vec![], "critical Digital Signature"),
             (vec![crl_sign], "CRL Sign"),
         ] {
-            let cert = try_sign_csr(csr_with(exts), crate::CaRights::Allow).unwrap();
+            let cert = try_sign_csr(&test_ca(), csr_with(exts), crate::CaRights::Allow).unwrap();
             assert_eq!(
                 extension_values(&cert, "Basic Constraints"),
                 ["critical CA:FALSE"]
@@ -1424,9 +1463,9 @@ mod tests {
         const MS_EXT_REQ: &str = "1.3.6.1.4.1.311.2.1.14";
         const MORE_THAN_ONE: &str = "more than one extension request";
 
-        let usage = extension("keyUsage", b"\x03\x02\x07\x80").to_der().unwrap();
+        let usage = extension("keyUsage", DIGITAL_SIGNATURE).to_der().unwrap();
         let list = der(0x30, &[&usage]);
-        let other = critical_extension("nameConstraints", b"\x30\x00");
+        let other = critical_extension("nameConstraints", EMPTY_SEQUENCE);
         let other = der(0x30, &[&other.to_der().unwrap()]);
         let empty = der(0x30, &[]);
         let indefinite_length = [b"\x30\x80", &usage[..], b"\x00\x00"].concat();
@@ -1442,8 +1481,12 @@ mod tests {
             vec![&request, &utf8_password],
             vec![&ia5_password, &request],
         ] {
-            let cert =
-                try_sign_csr(csr_with_attributes(&attributes), crate::CaRights::Deny).unwrap();
+            let cert = try_sign_csr(
+                &test_ca(),
+                csr_with_attributes(&attributes),
+                crate::CaRights::Deny,
+            )
+            .unwrap();
             let key_usage = extension_values(&cert, "Key Usage");
             assert_eq!(key_usage, ["Digital Signature"], "{attributes:02x?}");
         }
@@ -1453,7 +1496,7 @@ mod tests {
             csr_with_attributes(&[&utf8_password]),
             csr_with_attributes(&[&attribute(EXT_REQ, &[&empty])]),
         ] {
-            let cert = try_sign_csr(csr, crate::CaRights::Deny).unwrap();
+            let cert = try_sign_csr(&test_ca(), csr, crate::CaRights::Deny).unwrap();
             let usage = extension_values(&cert, "Extended Key Usage");
             assert_eq!(usage, ["critical TLS Web Client Authentication"]);
         }
@@ -1496,16 +1539,21 @@ mod tests {
                 "not valid DER",
             ),
         ] {
-            match try_sign_csr(csr_with_attributes(&attributes), crate::CaRights::Deny) {
-                Ok(cert) => panic!("no error '{expected}', got: {}", cert_text(&cert)),
-                Err(err) => assert!(err.to_string().contains(expected), "{expected}: {err:#}"),
-            }
+            assert_err(
+                try_sign_csr(
+                    &test_ca(),
+                    csr_with_attributes(&attributes),
+                    crate::CaRights::Deny,
+                ),
+                expected,
+            );
         }
     }
 
     #[test]
     fn rejects_csr_with_indefinite_length() {
         let err = try_sign_csr(
+            &test_ca(),
             encode_csr(b"\x30\x80\x00\x00", b"\xa0\x00"),
             crate::CaRights::Deny,
         )
@@ -1537,7 +1585,7 @@ mod tests {
     /// `X509ReqBuilder` cannot add a second extension request attribute, so the
     /// CSR is encoded here. Its signature is not valid.
     fn encode_csr(subject: &[u8], attributes: &[u8]) -> openssl::x509::X509Req {
-        let key = openssl::rsa::Rsa::generate(2048).unwrap();
+        let key = test_key();
         let version = b"\x02\x01\x00";
         let public_key = key.public_key_to_der().unwrap();
         let info = der(0x30, &[version, subject, &public_key, attributes]);
@@ -1555,14 +1603,7 @@ mod tests {
     }
 
     fn assert_rejected_subject(result: anyhow::Result<openssl::x509::X509>) {
-        match result {
-            Ok(cert) => panic!("no error, got: {}", cert_text(&cert)),
-            Err(err) => assert!(
-                err.to_string()
-                    .contains("subject is the subject of a CA certificate"),
-                "{err:#}"
-            ),
-        }
+        assert_err(result, "subject is the subject of a CA certificate");
     }
 
     #[test]
@@ -1579,7 +1620,11 @@ mod tests {
         ]);
         for subject in [&root_subject, &variant] {
             for ca_rights in [crate::CaRights::Deny, crate::CaRights::Allow] {
-                assert_rejected_subject(try_sign_csr(csr_with_subject(subject, vec![]), ca_rights));
+                assert_rejected_subject(try_sign_csr(
+                    &test_ca(),
+                    csr_with_subject(subject, vec![]),
+                    ca_rights,
+                ));
             }
         }
     }
@@ -1593,18 +1638,12 @@ mod tests {
         let root_subject = ca.ca_cert_stack[1].subject_name();
         let csr = csr_with_subject(root_subject, vec![]);
 
-        assert_rejected_subject(ca.create_cert(
-            &csr.public_key().unwrap(),
-            "",
-            &Some(csr),
-            1,
-            crate::CaRights::Deny,
-        ));
+        assert_rejected_subject(try_sign_csr(&ca, csr, crate::CaRights::Deny));
     }
 
     #[test]
     fn rejects_cn_that_gives_subject_of_ca() {
-        let key = openssl::rsa::Rsa::generate(2048).unwrap();
+        let key = test_key();
         let subject = name(&[
             ("C", "DE"),
             ("ST", "BY"),
@@ -1647,22 +1686,9 @@ mod tests {
     }
 
     fn ca_with_subject(subject: &openssl::x509::X509NameRef) -> crate::Crypto {
-        let key = openssl::rsa::Rsa::generate(2048).unwrap();
+        let key = test_key();
         let ca_cert = self_signed_ca(&key, subject);
         crate::Crypto::new(&key.private_key_to_pem().unwrap(), &ca_cert).unwrap()
-    }
-
-    fn try_sign_csr_by(
-        ca: &crate::Crypto,
-        csr: openssl::x509::X509Req,
-    ) -> anyhow::Result<openssl::x509::X509> {
-        ca.create_cert(
-            &csr.public_key().unwrap(),
-            "",
-            &Some(csr),
-            1,
-            crate::CaRights::Allow,
-        )
     }
 
     #[test]
@@ -1678,7 +1704,11 @@ mod tests {
             "Édge 𝐎ffice",
         ] {
             let subject = name(&[("O", "conplement AG"), ("CN", cn)]);
-            assert_rejected_subject(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])));
+            assert_rejected_subject(try_sign_csr(
+                &ca,
+                csr_with_subject(&subject, vec![]),
+                crate::CaRights::Allow,
+            ));
         }
     }
 
@@ -1688,7 +1718,11 @@ mod tests {
         {
             let ca = ca_with_subject(&name(&[("CN", ca_cn)]));
             let subject = name(&[("CN", cn)]);
-            assert_rejected_subject(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])));
+            assert_rejected_subject(try_sign_csr(
+                &ca,
+                csr_with_subject(&subject, vec![]),
+                crate::CaRights::Allow,
+            ));
         }
     }
 
@@ -1707,9 +1741,18 @@ mod tests {
         };
         let ca = ca_with_subject(&unique_id("Edge CA"));
         let subject = unique_id("Ｅｄｇｅ ＣＡ");
-        assert_rejected_subject(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])));
+        assert_rejected_subject(try_sign_csr(
+            &ca,
+            csr_with_subject(&subject, vec![]),
+            crate::CaRights::Allow,
+        ));
         let subject = unique_id("Device");
-        assert!(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])).is_ok());
+        assert!(try_sign_csr(
+            &ca,
+            csr_with_subject(&subject, vec![]),
+            crate::CaRights::Allow
+        )
+        .is_ok());
     }
 
     #[test]
@@ -1722,7 +1765,12 @@ mod tests {
             name(&[("OU", "conplement AG"), ("CN", "Édge Office")]),
             name(&[("CN", "Édge Office")]),
         ] {
-            let cert = try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])).unwrap();
+            let cert = try_sign_csr(
+                &ca,
+                csr_with_subject(&subject, vec![]),
+                crate::CaRights::Allow,
+            )
+            .unwrap();
             assert_eq!(
                 cert.subject_name().to_der().unwrap(),
                 subject.to_der().unwrap()
@@ -1740,7 +1788,12 @@ mod tests {
             ("OU", "TEST Root CA"),
             ("CN", "TEST Device"),
         ]);
-        let cert = try_sign_csr(csr_with_subject(&subject, vec![]), crate::CaRights::Deny).unwrap();
+        let cert = try_sign_csr(
+            &test_ca(),
+            csr_with_subject(&subject, vec![]),
+            crate::CaRights::Deny,
+        )
+        .unwrap();
         assert_eq!(
             cert.subject_name().to_der().unwrap(),
             subject.to_der().unwrap()
@@ -1785,7 +1838,7 @@ mod tests {
 
     #[test]
     fn rejects_small_key_in_ca_certificate() {
-        let small_root = create_cert_from_scatch(&openssl::rsa::Rsa::generate(1024).unwrap());
+        let small_root = create_cert_from_scratch(&openssl::rsa::Rsa::generate(1024).unwrap());
         assert_eq!(
             ca_chain_error(&small_root),
             "CA certificate 1 key is too small: RSA key has 1024 bits, the minimum is 2048"
@@ -1795,7 +1848,7 @@ mod tests {
     #[test]
     fn rejects_small_key_in_any_ca_certificate_of_chain() {
         let mut ca_cert = std::fs::read("test-data/intermediate-ca.crt").unwrap();
-        ca_cert.extend(create_cert_from_scatch(
+        ca_cert.extend(create_cert_from_scratch(
             &openssl::rsa::Rsa::generate(1024).unwrap(),
         ));
         assert_eq!(
