@@ -1,8 +1,6 @@
 use anyhow::{Context, Result};
-use byteorder::{BigEndian, ReadBytesExt};
 use log::debug;
 use std::collections::HashSet;
-use std::io::Cursor;
 use std::sync::Once;
 use x509_parser::asn1_rs::{oid, Any, DerParser, Error, Oid, Sequence, SequenceIterator, Set};
 use x509_parser::extensions::{GeneralName, ParsedExtension};
@@ -10,6 +8,9 @@ use x509_parser::oid_registry::OID_PKCS9_EXTENSION_REQUEST;
 use x509_parser::prelude::FromDer;
 
 const OID_MS_EXTENSION_REQUEST: Oid = oid!(1.3.6 .1 .4 .1 .311 .2 .1 .14);
+
+// RFC 5280 defines 9 key usage bits.
+const KNOWN_KEY_USAGES: u16 = 0x1ff;
 
 static OPENSSL_INIT_ONCE: Once = Once::new();
 
@@ -107,25 +108,200 @@ fn check_key_size<T: openssl::pkey::HasPublic>(key: &openssl::pkey::PKeyRef<T>) 
     Ok(())
 }
 
-fn default_basic_constraints() -> Result<openssl::x509::X509Extension, openssl::error::ErrorStack> {
-    openssl::x509::extension::BasicConstraints::new()
-        .critical()
-        .build()
+/// What the extensions of a CSR request. The defaults and the CA rights check
+/// depend on it.
+#[derive(Default)]
+struct Requested {
+    basic_constraints: bool,
+    key_usage: bool,
+    extended_key_usage: bool,
+    ca: bool,
+    key_cert_sign: bool,
+    crl_sign: bool,
 }
 
-fn default_extended_key_usage() -> Result<openssl::x509::X509Extension, openssl::error::ErrorStack>
-{
-    openssl::x509::extension::ExtendedKeyUsage::new()
-        .critical()
-        .client_auth()
-        .build()
+/// Adds the defaults for what is not requested: basic constraints, and key
+/// usage and extended key usage if neither of them is requested.
+fn append_defaults(
+    cert_builder: &mut openssl::x509::X509Builder,
+    requested: &Requested,
+) -> Result<()> {
+    use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
+
+    if !requested.basic_constraints {
+        cert_builder.append_extension(BasicConstraints::new().critical().build()?)?;
+    }
+    // A default next to a requested usage can contradict it, e.g. clientAuth
+    // next to a key usage without digitalSignature.
+    if !requested.key_usage && !requested.extended_key_usage {
+        cert_builder.append_extension(ExtendedKeyUsage::new().critical().client_auth().build()?)?;
+        cert_builder.append_extension(KeyUsage::new().critical().digital_signature().build()?)?;
+    }
+    Ok(())
 }
 
-fn default_key_usage() -> Result<openssl::x509::X509Extension, openssl::error::ErrorStack> {
-    openssl::x509::extension::KeyUsage::new()
-        .critical()
-        .digital_signature()
-        .build()
+fn copy_san(
+    san: &x509_parser::extensions::SubjectAlternativeName,
+    critical: bool,
+    context: &openssl::x509::X509v3Context,
+) -> Result<openssl::x509::X509Extension> {
+    anyhow::ensure!(
+        !san.general_names.is_empty(),
+        "CSR has an empty subject alternative name extension"
+    );
+    let mut out = openssl::x509::extension::SubjectAlternativeName::new();
+    if critical {
+        out.critical();
+    }
+    for item in san.general_names.iter() {
+        let unsupported = match item {
+            GeneralName::DNSName(name) => {
+                anyhow::ensure!(
+                    is_valid_dns_name(name),
+                    "CSR has an invalid entry in the subject alternative name: DNS name {name:?}"
+                );
+                out.dns(name);
+                continue;
+            }
+            GeneralName::IPAddress(ip) => {
+                let ip: std::net::IpAddr = if let Ok(octets) = <[u8; 4]>::try_from(*ip) {
+                    octets.into()
+                } else if let Ok(octets) = <[u8; 16]>::try_from(*ip) {
+                    octets.into()
+                } else {
+                    anyhow::bail!(
+                        "CSR has an invalid entry in the subject alternative name: IP address with {} bytes",
+                        ip.len()
+                    );
+                };
+                out.ip(&ip.to_string());
+                continue;
+            }
+            // The parser reports an undecodable name as `Invalid`.
+            GeneralName::Invalid(tag, _) => {
+                anyhow::bail!(
+                    "CSR has an invalid entry in the subject alternative name: GeneralName type {}",
+                    tag.0
+                );
+            }
+            GeneralName::OtherName(oid, _) => format!("otherName {}", oid_to_string(oid)),
+            GeneralName::RFC822Name(name) => format!("rfc822Name {name:?}"),
+            GeneralName::X400Address(_) => "x400Address".to_string(),
+            GeneralName::DirectoryName(_) => "directoryName".to_string(),
+            GeneralName::EDIPartyName(_) => "ediPartyName".to_string(),
+            GeneralName::URI(uri) => format!("URI {uri:?}"),
+            GeneralName::RegisteredID(oid) => format!("registeredID {}", oid_to_string(oid)),
+        };
+        anyhow::bail!(
+            "CSR has an unsupported entry in the subject alternative name: {unsupported}"
+        );
+    }
+    Ok(out.build(context)?)
+}
+
+fn copy_key_usage(
+    ku: &x509_parser::extensions::KeyUsage,
+    critical: bool,
+) -> Result<openssl::x509::X509Extension> {
+    anyhow::ensure!(
+        ku.flags & KNOWN_KEY_USAGES != 0,
+        "CSR has a key usage extension without a known usage"
+    );
+    let mut out = openssl::x509::extension::KeyUsage::new();
+    if critical {
+        out.critical();
+    }
+    if ku.crl_sign() {
+        out.crl_sign();
+    }
+    if ku.data_encipherment() {
+        out.data_encipherment();
+    }
+    if ku.decipher_only() {
+        out.decipher_only();
+    }
+    if ku.digital_signature() {
+        out.digital_signature();
+    }
+    if ku.encipher_only() {
+        out.encipher_only();
+    }
+    if ku.key_agreement() {
+        out.key_agreement();
+    }
+    if ku.key_cert_sign() {
+        out.key_cert_sign();
+    }
+    if ku.key_encipherment() {
+        out.key_encipherment();
+    }
+    if ku.non_repudiation() {
+        out.non_repudiation();
+    }
+    Ok(out.build()?)
+}
+
+fn copy_basic_constraints(
+    bc: &x509_parser::extensions::BasicConstraints,
+    critical: bool,
+) -> Result<openssl::x509::X509Extension> {
+    let mut out = openssl::x509::extension::BasicConstraints::new();
+    if critical {
+        out.critical();
+    }
+    // pathlen is always 0, also if the CSR requests more: the new CA can sign
+    // only leaf certificates.
+    if bc.ca {
+        out.ca().pathlen(0);
+    }
+    Ok(out.build()?)
+}
+
+fn copy_extended_key_usage(
+    eku: &x509_parser::extensions::ExtendedKeyUsage,
+    critical: bool,
+) -> Result<openssl::x509::X509Extension> {
+    anyhow::ensure!(
+        !eku.ocsp_signing && !eku.any,
+        "CSR requests a forbidden extended key usage (OCSPSigning or anyExtendedKeyUsage)"
+    );
+    anyhow::ensure!(
+        eku.other.is_empty(),
+        "CSR requests an unsupported extended key usage: {}",
+        eku.other
+            .iter()
+            .map(oid_to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    anyhow::ensure!(
+        eku.client_auth
+            || eku.code_signing
+            || eku.email_protection
+            || eku.server_auth
+            || eku.time_stamping,
+        "CSR has an empty extended key usage extension"
+    );
+    let mut out = openssl::x509::extension::ExtendedKeyUsage::new();
+    if critical {
+        out.critical();
+    }
+    if eku.client_auth {
+        out.client_auth();
+    }
+    if eku.code_signing {
+        out.code_signing();
+    }
+    if eku.email_protection {
+        out.email_protection();
+    }
+    if eku.server_auth {
+        out.server_auth();
+    }
+    if eku.time_stamping {
+        out.time_stamping();
+    }
+    Ok(out.build()?)
 }
 
 /// Decides whether a CSR may request CA rights: the basic constraint CA:TRUE or
@@ -187,10 +363,7 @@ impl Crypto {
         &self,
         cert_builder: &mut openssl::x509::X509Builder,
     ) -> Result<(), anyhow::Error> {
-        cert_builder.append_extension(default_basic_constraints()?)?;
-        cert_builder.append_extension(default_extended_key_usage()?)?;
-        cert_builder.append_extension(default_key_usage()?)?;
-        Ok(())
+        append_defaults(cert_builder, &Requested::default())
     }
 
     /// Copies the supported extensions of a CSR. If it does not request a CA
@@ -207,248 +380,78 @@ impl Crypto {
         ca_cert: &openssl::x509::X509,
         ca_rights: CaRights,
     ) -> Result<(), anyhow::Error> {
-        let mut has_basic_constraints = false;
-        let mut has_key_usage = false;
-        let mut has_extended_key_usage = false;
-        let mut is_ca = false;
-        let mut key_cert_sign = false;
-        let mut crl_sign = false;
+        let mut requested = Requested::default();
         let mut seen_oids = HashSet::new();
         for ext in extensions.iter() {
             let ext_der = ext.to_der()?;
-            debug!("{:x?}", ext_der);
-            let res = x509_parser::extensions::X509Extension::from_der(ext_der.as_ref());
-            match res {
-                Ok((_rem, ext)) => {
-                    debug!("Extension OID: {}", ext.oid);
-                    debug!("  Critical: {}", ext.critical);
-                    // RFC 5280 allows each extension only once.
-                    anyhow::ensure!(
-                        seen_oids.insert(ext.oid.as_bytes().to_vec()),
-                        "CSR has the extension {} more than once",
+            let (_, ext) =
+                x509_parser::extensions::X509Extension::from_der(&ext_der).map_err(|err| {
+                    anyhow::anyhow!("CSR has an extension that cannot be parsed: {err}")
+                })?;
+            debug!("Extension OID: {}", ext.oid);
+            debug!("  Critical: {}", ext.critical);
+            // RFC 5280 allows each extension only once.
+            anyhow::ensure!(
+                seen_oids.insert(ext.oid.as_bytes().to_vec()),
+                "CSR has the extension {} more than once",
+                oid_to_string(&ext.oid)
+            );
+            let copy = match ext.parsed_extension() {
+                ParsedExtension::SubjectAlternativeName(san) => copy_san(
+                    san,
+                    ext.critical,
+                    &cert_builder.x509v3_context(Some(ca_cert), None),
+                )?,
+                ParsedExtension::KeyUsage(ku) => {
+                    requested.key_usage = true;
+                    requested.key_cert_sign = ku.key_cert_sign();
+                    requested.crl_sign = ku.crl_sign();
+                    copy_key_usage(ku, ext.critical)?
+                }
+                ParsedExtension::BasicConstraints(bc) => {
+                    requested.basic_constraints = true;
+                    requested.ca = bc.ca;
+                    copy_basic_constraints(bc, ext.critical)?
+                }
+                ParsedExtension::ExtendedKeyUsage(eku) => {
+                    requested.extended_key_usage = true;
+                    copy_extended_key_usage(eku, ext.critical)?
+                }
+                ParsedExtension::ParseError { error } => {
+                    anyhow::bail!(
+                        "CSR has an extension {} that cannot be parsed: {error}",
                         oid_to_string(&ext.oid)
                     );
-                    let parsed_ext = ext.parsed_extension();
-                    match parsed_ext {
-                        ParsedExtension::SubjectAlternativeName(san) => {
-                            anyhow::ensure!(
-                                !san.general_names.is_empty(),
-                                "CSR has an empty subject alternative name extension"
-                            );
-                            let ext_ctx = cert_builder.x509v3_context(Some(ca_cert), None);
-                            let mut san_ext =
-                                &mut openssl::x509::extension::SubjectAlternativeName::new();
-                            if ext.critical {
-                                san_ext = san_ext.critical();
-                            }
-
-                            for item in san.general_names.iter() {
-                                let unsupported = match item {
-                                    GeneralName::DNSName(name) => {
-                                        anyhow::ensure!(
-                                            is_valid_dns_name(name),
-                                            "CSR has an invalid entry in the subject alternative name: DNS name {name:?}"
-                                        );
-                                        san_ext.dns(name);
-                                        continue;
-                                    }
-                                    GeneralName::IPAddress(ip) => {
-                                        if ip.len() == 4 {
-                                            // ipv4
-                                            // ip is in network byte order (bit endian)
-                                            let mut rdr = Cursor::new(ip);
-                                            let addr = rdr.read_u32::<BigEndian>().unwrap();
-                                            let ipv4 = std::net::Ipv4Addr::from(addr);
-                                            san_ext.ip(&ipv4.to_string());
-                                        } else if ip.len() == 16 {
-                                            // ipv6
-                                            // ip is in network byte order (bit endian)
-                                            let mut rdr = Cursor::new(ip);
-                                            let addr = rdr.read_u128::<BigEndian>().unwrap();
-                                            let ipv6 = std::net::Ipv6Addr::from(addr);
-                                            san_ext.ip(&ipv6.to_string());
-                                        } else {
-                                            anyhow::bail!(
-                                                "CSR has an invalid entry in the subject alternative name: IP address with {} bytes",
-                                                ip.len()
-                                            );
-                                        }
-                                        continue;
-                                    }
-                                    // The parser reports an undecodable name as `Invalid`.
-                                    GeneralName::Invalid(tag, _) => {
-                                        anyhow::bail!(
-                                            "CSR has an invalid entry in the subject alternative name: GeneralName type {}",
-                                            tag.0
-                                        );
-                                    }
-                                    GeneralName::OtherName(oid, _) => {
-                                        format!("otherName {}", oid_to_string(oid))
-                                    }
-                                    GeneralName::RFC822Name(name) => {
-                                        format!("rfc822Name {name:?}")
-                                    }
-                                    GeneralName::X400Address(_) => "x400Address".to_string(),
-                                    GeneralName::DirectoryName(_) => "directoryName".to_string(),
-                                    GeneralName::EDIPartyName(_) => "ediPartyName".to_string(),
-                                    GeneralName::URI(uri) => format!("URI {uri:?}"),
-                                    GeneralName::RegisteredID(oid) => {
-                                        format!("registeredID {}", oid_to_string(oid))
-                                    }
-                                };
-                                anyhow::bail!(
-                                    "CSR has an unsupported entry in the subject alternative name: {unsupported}"
-                                );
-                            }
-                            let san_ext = san_ext.build(&ext_ctx)?;
-                            cert_builder.append_extension(san_ext)?;
-                        }
-                        ParsedExtension::KeyUsage(ku) => {
-                            has_key_usage = true;
-                            key_cert_sign = ku.key_cert_sign();
-                            crl_sign = ku.crl_sign();
-                            // RFC 5280 defines 9 usage bits.
-                            anyhow::ensure!(
-                                ku.flags & 0x1ff != 0,
-                                "CSR has a key usage extension without a known usage"
-                            );
-                            let mut out = &mut openssl::x509::extension::KeyUsage::new();
-                            if ext.critical {
-                                out = out.critical();
-                            }
-                            if ku.crl_sign() {
-                                out = out.crl_sign();
-                            }
-                            if ku.data_encipherment() {
-                                out = out.data_encipherment();
-                            }
-                            if ku.decipher_only() {
-                                out = out.decipher_only();
-                            }
-                            if ku.digital_signature() {
-                                out = out.digital_signature();
-                            }
-                            if ku.encipher_only() {
-                                out = out.encipher_only();
-                            }
-                            if ku.key_agreement() {
-                                out = out.key_agreement();
-                            }
-                            if ku.key_cert_sign() {
-                                out = out.key_cert_sign();
-                            }
-                            if ku.key_encipherment() {
-                                out = out.key_encipherment();
-                            }
-                            if ku.non_repudiation() {
-                                out = out.non_repudiation();
-                            }
-                            cert_builder.append_extension(out.build()?)?;
-                        }
-                        ParsedExtension::BasicConstraints(bc) => {
-                            has_basic_constraints = true;
-                            is_ca = bc.ca;
-                            let mut out = &mut openssl::x509::extension::BasicConstraints::new();
-                            if ext.critical {
-                                out = out.critical();
-                            }
-                            if bc.ca {
-                                out = out.ca().pathlen(0);
-                            }
-                            // Security constraint - least priviledge:
-                            //   Do not copy pathlen from CSR, instead force it to 0 so the cert only can sign leaf certs.
-                            // Next line would use pathlen from CSR:
-                            //   if bc.path_len_constraint.is_some() { out = out.pathlen(bc.path_len_constraint.unwrap()); }
-                            cert_builder.append_extension(out.build()?)?;
-                        }
-                        ParsedExtension::ExtendedKeyUsage(eku) => {
-                            has_extended_key_usage = true;
-                            anyhow::ensure!(
-                                !eku.ocsp_signing && !eku.any,
-                                "CSR requests a forbidden extended key usage (OCSPSigning or anyExtendedKeyUsage)"
-                            );
-                            anyhow::ensure!(
-                                eku.other.is_empty(),
-                                "CSR requests an unsupported extended key usage: {}",
-                                eku.other
-                                    .iter()
-                                    .map(oid_to_string)
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            );
-                            anyhow::ensure!(
-                                eku.client_auth
-                                    || eku.code_signing
-                                    || eku.email_protection
-                                    || eku.server_auth
-                                    || eku.time_stamping,
-                                "CSR has an empty extended key usage extension"
-                            );
-                            let mut out = &mut openssl::x509::extension::ExtendedKeyUsage::new();
-                            if ext.critical {
-                                out = out.critical();
-                            }
-                            if eku.client_auth {
-                                out = out.client_auth();
-                            }
-                            if eku.code_signing {
-                                out = out.code_signing();
-                            }
-                            if eku.email_protection {
-                                out = out.email_protection();
-                            }
-                            if eku.server_auth {
-                                out = out.server_auth();
-                            }
-                            if eku.time_stamping {
-                                out = out.time_stamping();
-                            }
-                            cert_builder.append_extension(out.build()?)?;
-                        }
-                        ParsedExtension::ParseError { error } => {
-                            anyhow::bail!(
-                                "CSR has an extension {} that cannot be parsed: {error}",
-                                oid_to_string(&ext.oid)
-                            );
-                        }
-                        _ => {
-                            anyhow::ensure!(
-                                !ext.critical,
-                                "CSR has a critical extension {} that is not supported",
-                                oid_to_string(&ext.oid)
-                            );
-                            debug!("ignore extension: {}", oid_to_string(&ext.oid));
-                        }
-                    }
                 }
-                Err(err) => anyhow::bail!("CSR has an extension that cannot be parsed: {err}"),
-            }
+                _ => {
+                    anyhow::ensure!(
+                        !ext.critical,
+                        "CSR has a critical extension {} that is not supported",
+                        oid_to_string(&ext.oid)
+                    );
+                    debug!("ignore extension: {}", oid_to_string(&ext.oid));
+                    continue;
+                }
+            };
+            cert_builder.append_extension(copy)?;
         }
 
         anyhow::ensure!(
-            ca_rights == CaRights::Allow || !(is_ca || key_cert_sign || crl_sign),
+            ca_rights == CaRights::Allow
+                || !(requested.ca || requested.key_cert_sign || requested.crl_sign),
             "CSR requests CA rights (CA:TRUE, keyCertSign or cRLSign), but the caller does not allow them"
         );
         // The defaults do not fit a CA: without keyCertSign it cannot sign, and
         // its extended key usage also limits the certificates below it.
-        if is_ca {
+        if requested.ca {
             return Ok(());
         }
         // RFC 5280 allows keyCertSign only together with CA:TRUE.
         anyhow::ensure!(
-            !key_cert_sign,
+            !requested.key_cert_sign,
             "CSR requests the key usage keyCertSign without the basic constraint CA:TRUE"
         );
-        if !has_basic_constraints {
-            cert_builder.append_extension(default_basic_constraints()?)?;
-        }
-        // A default next to a requested usage can contradict it, e.g. clientAuth
-        // next to a key usage without digitalSignature.
-        if !has_key_usage && !has_extended_key_usage {
-            cert_builder.append_extension(default_extended_key_usage()?)?;
-            cert_builder.append_extension(default_key_usage()?)?;
-        }
-        Ok(())
+        append_defaults(cert_builder, &requested)
     }
 
     /// Without a CSR, the certificate has the subject `cn` and never gets CA
@@ -515,7 +518,7 @@ impl Crypto {
         cert_builder.set_serial_number(&serial_number_asn)?;
         cert_builder.set_subject_name(subject_name)?;
         cert_builder.set_pubkey(pub_key)?;
-        let ca_cert = self.ca_cert_stack.first().context("empty ca cert chain")?;
+        let ca_cert = self.ca_cert()?;
         let issuer = ca_cert.subject_name();
         cert_builder.set_issuer_name(issuer)?;
 
@@ -550,12 +553,20 @@ impl Crypto {
         cert_builder.append_extension(aki)?;
         cert_builder.sign(&self.ca_key, openssl::hash::MessageDigest::sha256())?;
         let created_cert = cert_builder.build();
-        self.verify_cert(&created_cert.to_pem()?)?;
+        self.verify(&created_cert)?;
         Ok(created_cert)
+    }
+
+    fn ca_cert(&self) -> Result<&openssl::x509::X509> {
+        self.ca_cert_stack.first().context("empty ca cert chain")
     }
 
     pub fn verify_cert(&self, cert: &[u8]) -> Result<(), anyhow::Error> {
         let cert = openssl::x509::X509::from_pem(cert)?;
+        self.verify(&cert)
+    }
+
+    fn verify(&self, cert: &openssl::x509::X509Ref) -> Result<()> {
         let mut truststore_builder = openssl::x509::store::X509StoreBuilder::new()?;
         for i in self.ca_cert_stack.iter() {
             truststore_builder.add_cert(i.clone())?;
@@ -565,7 +576,7 @@ impl Crypto {
         let mut truststore_context = openssl::x509::X509StoreContext::new()?;
         let empty_cert_chain = openssl::stack::Stack::new()?;
 
-        if !truststore_context.init(&truststore, &cert, &empty_cert_chain, |c| c.verify_cert())? {
+        if !truststore_context.init(&truststore, cert, &empty_cert_chain, |c| c.verify_cert())? {
             return Err(anyhow::anyhow!(
                 "couldn't verify certificate against ca chain, reason: {}",
                 truststore_context.error(),
@@ -608,14 +619,7 @@ impl Crypto {
     }
 
     pub fn get_csr_builder(&self) -> Result<openssl::x509::X509ReqBuilder> {
-        let key = &self.ca_key;
-        let cert = self
-            .ca_cert_stack
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("empty ca cert chain"))?;
-        let csr_builder = Self::get_csr_builder_from_key_and_cert(key, cert)?;
-
-        Ok(csr_builder)
+        Self::get_csr_builder_from_key_and_cert(&self.ca_key, self.ca_cert()?)
     }
 }
 
