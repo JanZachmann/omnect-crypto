@@ -423,7 +423,8 @@ impl Crypto {
     }
 
     /// Without a CSR, the certificate has the subject `cn` and never gets CA
-    /// rights, also with `CaRights::Allow`.
+    /// rights, also with `CaRights::Allow`. A subject that equals the subject
+    /// of a CA certificate in the chain is an error.
     pub fn create_cert(
         &self,
         pub_key: &openssl::pkey::PKey<openssl::pkey::Public>,
@@ -450,6 +451,15 @@ impl Crypto {
                 &subject_name.build()
             }
         };
+        // A certificate with the subject of a CA can stand in for that CA:
+        // verifiers take it as self-issued, which pathlen does not count,
+        // and can take it as the issuer of a chain or a CRL.
+        for ca_cert in &self.ca_cert_stack {
+            anyhow::ensure!(
+                subject_name.try_cmp(ca_cert.subject_name())? != std::cmp::Ordering::Equal,
+                "subject is the subject of a CA certificate in the chain"
+            );
+        }
 
         let mut cert_builder = openssl::x509::X509Builder::new()?;
         cert_builder.set_version(2)?;
@@ -568,26 +578,31 @@ mod tests {
     use log::debug;
 
     fn create_cert_from_scatch(key: &openssl::rsa::Rsa<openssl::pkey::Private>) -> Vec<u8> {
+        let mut subject_name = openssl::x509::X509NameBuilder::new().unwrap();
+        subject_name
+            .append_entry_by_text("CN", "test_ca_cert")
+            .unwrap();
+        self_signed_ca(key, &subject_name.build())
+    }
+
+    fn self_signed_ca(
+        key: &openssl::rsa::Rsa<openssl::pkey::Private>,
+        subject_name: &openssl::x509::X509NameRef,
+    ) -> Vec<u8> {
         let serial_number = openssl::bn::BigNum::from_u32(1).unwrap();
         let serial_number_asn = openssl::asn1::Asn1Integer::from_bn(&serial_number).unwrap();
         let not_before = openssl::asn1::Asn1Time::days_from_now(0).unwrap();
         let not_after = openssl::asn1::Asn1Time::days_from_now(1).unwrap();
 
-        let mut subject_name = openssl::x509::X509NameBuilder::new().unwrap();
-        subject_name
-            .append_entry_by_text("CN", "test_ca_cert")
-            .unwrap();
-        let subject_name = subject_name.build();
         let mut cert_builder = openssl::x509::X509Builder::new().unwrap();
         cert_builder.set_version(2).unwrap();
         cert_builder.set_not_before(&not_before).unwrap();
         cert_builder.set_not_after(&not_after).unwrap();
         cert_builder.set_serial_number(&serial_number_asn).unwrap();
-        cert_builder.set_subject_name(&subject_name).unwrap();
+        cert_builder.set_subject_name(subject_name).unwrap();
         let pkey = openssl::pkey::PKey::from_rsa(key.clone()).unwrap();
         cert_builder.set_pubkey(&pkey).unwrap();
-        let issuer = subject_name; // self signed certificate
-        cert_builder.set_issuer_name(&issuer).unwrap();
+        cert_builder.set_issuer_name(subject_name).unwrap();
         let basic_constraints = openssl::x509::extension::BasicConstraints::new()
             .ca()
             .critical()
@@ -775,10 +790,21 @@ mod tests {
     }
 
     fn csr_with(exts: Vec<openssl::x509::X509Extension>) -> openssl::x509::X509Req {
+        csr_with_subject(
+            &openssl::x509::X509NameBuilder::new().unwrap().build(),
+            exts,
+        )
+    }
+
+    fn csr_with_subject(
+        subject: &openssl::x509::X509NameRef,
+        exts: Vec<openssl::x509::X509Extension>,
+    ) -> openssl::x509::X509Req {
         let key = openssl::rsa::Rsa::generate(2048).unwrap();
         let key = openssl::pkey::PKey::from_rsa(key).unwrap();
         let mut csr_builder = openssl::x509::X509Req::builder().unwrap();
         csr_builder.set_pubkey(&key).unwrap();
+        csr_builder.set_subject_name(subject).unwrap();
         if !exts.is_empty() {
             let mut stack = openssl::stack::Stack::new().unwrap();
             for ext in exts {
@@ -1391,6 +1417,104 @@ mod tests {
         let sha256_with_rsa = b"\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00";
         let csr = der(0x30, &[&info, sha256_with_rsa, b"\x03\x02\x00\x00"]);
         openssl::x509::X509Req::from_der(&csr).unwrap()
+    }
+
+    fn name(entries: &[(&str, &str)]) -> openssl::x509::X509Name {
+        let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+        for (field, value) in entries {
+            name.append_entry_by_text(field, value).unwrap();
+        }
+        name.build()
+    }
+
+    fn assert_rejected_subject(result: anyhow::Result<openssl::x509::X509>) {
+        match result {
+            Ok(cert) => panic!("no error, got: {}", cert_text(&cert)),
+            Err(err) => assert!(
+                err.to_string()
+                    .contains("subject is the subject of a CA certificate"),
+                "{err:#}"
+            ),
+        }
+    }
+
+    #[test]
+    fn rejects_subject_of_ca() {
+        let ca = test_ca();
+        let root_subject = ca.ca_cert_stack[0].subject_name().to_owned().unwrap();
+        let variant = name(&[
+            ("C", "de"),
+            ("ST", "BAVARIA"),
+            ("L", "Nuernberg"),
+            ("O", "conplement  AG"),
+            ("OU", " TEST root CA"),
+            ("CN", "test root ca "),
+        ]);
+        for subject in [&root_subject, &variant] {
+            for ca_rights in [crate::CaRights::Deny, crate::CaRights::Allow] {
+                assert_rejected_subject(try_sign_csr(csr_with_subject(subject, vec![]), ca_rights));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_subject_of_any_ca_in_chain() {
+        let ca_key = std::fs::read("test-data/intermediate-ca.key").unwrap();
+        let mut ca_cert = std::fs::read("test-data/intermediate-ca.crt").unwrap();
+        ca_cert.extend(std::fs::read("test-data/root-ca.crt").unwrap());
+        let ca = crate::Crypto::new(&ca_key, &ca_cert).unwrap();
+        let root_subject = ca.ca_cert_stack[1].subject_name();
+        let csr = csr_with_subject(root_subject, vec![]);
+
+        assert_rejected_subject(ca.create_cert(
+            &csr.public_key().unwrap(),
+            "",
+            &Some(csr),
+            1,
+            crate::CaRights::Deny,
+        ));
+    }
+
+    #[test]
+    fn rejects_cn_that_gives_subject_of_ca() {
+        let key = openssl::rsa::Rsa::generate(2048).unwrap();
+        let subject = name(&[
+            ("C", "DE"),
+            ("ST", "BY"),
+            ("O", "conplement AG"),
+            ("CN", "Edge CA"),
+        ]);
+        let ca_cert = self_signed_ca(&key, &subject);
+        let ca = crate::Crypto::new(&key.private_key_to_pem().unwrap(), &ca_cert).unwrap();
+        let pub_key = csr_with(vec![]).public_key().unwrap();
+
+        assert_rejected_subject(ca.create_cert(
+            &pub_key,
+            "Edge CA",
+            &None,
+            1,
+            crate::CaRights::Deny,
+        ));
+        assert!(ca
+            .create_cert(&pub_key, "Device", &None, 1, crate::CaRights::Deny)
+            .is_ok());
+    }
+
+    #[test]
+    fn accepts_subject_that_differs_from_ca() {
+        let subject = name(&[
+            ("C", "DE"),
+            ("ST", "Bavaria"),
+            ("L", "Nuernberg"),
+            ("O", "conplement AG"),
+            ("OU", "TEST Root CA"),
+            ("CN", "TEST Device"),
+        ]);
+        let cert = try_sign_csr(csr_with_subject(&subject, vec![]), crate::CaRights::Deny).unwrap();
+        assert_eq!(
+            cert.subject_name().to_der().unwrap(),
+            subject.to_der().unwrap()
+        );
     }
 
     #[test]
