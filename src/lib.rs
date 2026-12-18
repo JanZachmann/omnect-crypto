@@ -311,6 +311,91 @@ fn copy_extended_key_usage(
     Ok(out.build()?)
 }
 
+/// Copies the supported extensions of a CSR. If it does not request a CA
+/// certificate, missing basic constraints get the default, and so do key
+/// usage and extended key usage if the CSR has neither of them.
+/// An extension that occurs more than once is an error.
+///
+/// The caller must reject a CSR with more than one extension request:
+/// `X509Req::extensions` returns the extensions of only one.
+fn copy_extensions(
+    extensions: &openssl::stack::Stack<openssl::x509::X509Extension>,
+    cert_builder: &mut openssl::x509::X509Builder,
+    ca_cert: &openssl::x509::X509,
+    ca_rights: CaRights,
+) -> Result<(), anyhow::Error> {
+    let mut requested = Requested::default();
+    let mut seen_oids = HashSet::new();
+    for ext in extensions.iter() {
+        let ext_der = ext.to_der()?;
+        let (_, ext) = x509_parser::extensions::X509Extension::from_der(&ext_der)
+            .map_err(|err| anyhow::anyhow!("CSR has an extension that cannot be parsed: {err}"))?;
+        debug!("Extension OID: {}", ext.oid);
+        debug!("  Critical: {}", ext.critical);
+        // RFC 5280 allows each extension only once.
+        anyhow::ensure!(
+            seen_oids.insert(ext.oid.as_bytes().to_vec()),
+            "CSR has the extension {} more than once",
+            oid_to_string(&ext.oid)
+        );
+        let copy = match ext.parsed_extension() {
+            ParsedExtension::SubjectAlternativeName(san) => copy_san(
+                san,
+                ext.critical,
+                &cert_builder.x509v3_context(Some(ca_cert), None),
+            )?,
+            ParsedExtension::KeyUsage(ku) => {
+                requested.key_usage = true;
+                requested.key_cert_sign = ku.key_cert_sign();
+                requested.crl_sign = ku.crl_sign();
+                copy_key_usage(ku, ext.critical)?
+            }
+            ParsedExtension::BasicConstraints(bc) => {
+                requested.basic_constraints = true;
+                requested.ca = bc.ca;
+                copy_basic_constraints(bc, ext.critical)?
+            }
+            ParsedExtension::ExtendedKeyUsage(eku) => {
+                requested.extended_key_usage = true;
+                copy_extended_key_usage(eku, ext.critical)?
+            }
+            ParsedExtension::ParseError { error } => {
+                anyhow::bail!(
+                    "CSR has an extension {} that cannot be parsed: {error}",
+                    oid_to_string(&ext.oid)
+                );
+            }
+            _ => {
+                anyhow::ensure!(
+                    !ext.critical,
+                    "CSR has a critical extension {} that is not supported",
+                    oid_to_string(&ext.oid)
+                );
+                debug!("ignore extension: {}", oid_to_string(&ext.oid));
+                continue;
+            }
+        };
+        cert_builder.append_extension(copy)?;
+    }
+
+    anyhow::ensure!(
+        ca_rights == CaRights::Allow
+            || !(requested.ca || requested.key_cert_sign || requested.crl_sign),
+        "CSR requests CA rights (CA:TRUE, keyCertSign or cRLSign), but the caller does not allow them"
+    );
+    // The defaults do not fit a CA: without keyCertSign it cannot sign, and
+    // its extended key usage also limits the certificates below it.
+    if requested.ca {
+        return Ok(());
+    }
+    // RFC 5280 allows keyCertSign only together with CA:TRUE.
+    anyhow::ensure!(
+        !requested.key_cert_sign,
+        "CSR requests the key usage keyCertSign without the basic constraint CA:TRUE"
+    );
+    append_defaults(cert_builder, &requested)
+}
+
 /// Decides whether a CSR may request CA rights: the basic constraint CA:TRUE or
 /// the key usages keyCertSign and cRLSign.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,12 +408,13 @@ pub enum CaRights {
 
 #[derive(Clone)]
 pub struct Crypto {
-    pub ca_key: openssl::pkey::PKey<openssl::pkey::Private>,
-    pub ca_cert_stack: Vec<openssl::x509::X509>,
-    pub verify_flags: openssl::x509::verify::X509VerifyFlags,
+    ca_key: openssl::pkey::PKey<openssl::pkey::Private>,
+    ca_cert_stack: Vec<openssl::x509::X509>,
+    verify_flags: openssl::x509::verify::X509VerifyFlags,
 }
 
 impl Crypto {
+    /// `ca_cert` is the CA chain that starts with the certificate of `ca_key`.
     pub fn new(ca_key: &[u8], ca_cert: &[u8]) -> Result<Self> {
         OPENSSL_INIT_ONCE.call_once(openssl::init);
 
@@ -342,6 +428,10 @@ impl Crypto {
             check_key_size(&key)
                 .with_context(|| format!("CA certificate {} key is too small", i + 1))?;
         }
+        anyhow::ensure!(
+            ca_key.public_eq(&*ca_cert_stack[0].public_key()?),
+            "CA key does not match the first CA certificate"
+        );
         let verify_flags = openssl::x509::verify::X509VerifyFlags::POLICY_CHECK;
 
         Ok(Crypto {
@@ -349,6 +439,21 @@ impl Crypto {
             ca_cert_stack,
             verify_flags,
         })
+    }
+
+    pub fn ca_key(&self) -> &openssl::pkey::PKeyRef<openssl::pkey::Private> {
+        &self.ca_key
+    }
+
+    /// The CA chain, starting with the certificate of [`Self::ca_key`].
+    pub fn ca_cert_stack(&self) -> &[openssl::x509::X509] {
+        &self.ca_cert_stack
+    }
+
+    /// Accepts expired and not yet valid certificates in [`Self::verify_cert`]
+    /// and in the check of each new certificate.
+    pub fn skip_time_check(&mut self) {
+        self.verify_flags |= openssl::x509::verify::X509VerifyFlags::NO_CHECK_TIME;
     }
 
     pub fn create_cert_and_key(&self, name: &str, days: u32) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -360,112 +465,18 @@ impl Crypto {
 
         let pkey = openssl::pkey::PKey::from_rsa(pub_key)?;
 
-        let device_cert = self.create_cert(&pkey, name, &None, days, CaRights::Deny)?;
+        let device_cert = self.create_cert_for_cn(&pkey, name, days)?;
         let device_cert_pem = device_cert.to_pem()?;
 
         Ok((device_cert_pem, private_key_pem))
     }
 
-    pub fn default_extensions(
-        &self,
-        cert_builder: &mut openssl::x509::X509Builder,
-    ) -> Result<(), anyhow::Error> {
-        append_defaults(cert_builder, &Requested::default())
-    }
-
-    /// Copies the supported extensions of a CSR. If it does not request a CA
-    /// certificate, missing basic constraints get the default, and so do key
-    /// usage and extended key usage if the CSR has neither of them.
-    /// An extension that occurs more than once is an error.
+    /// Signs the key of `csr` with the subject and the supported extensions of
+    /// `csr`. The signature of `csr` is not checked.
     ///
-    /// The caller must reject a CSR with more than one extension request:
-    /// `X509Req::extensions` returns the extensions of only one.
-    pub fn copy_extensions(
-        &self,
-        extensions: &openssl::stack::Stack<openssl::x509::X509Extension>,
-        cert_builder: &mut openssl::x509::X509Builder,
-        ca_cert: &openssl::x509::X509,
-        ca_rights: CaRights,
-    ) -> Result<(), anyhow::Error> {
-        let mut requested = Requested::default();
-        let mut seen_oids = HashSet::new();
-        for ext in extensions.iter() {
-            let ext_der = ext.to_der()?;
-            let (_, ext) =
-                x509_parser::extensions::X509Extension::from_der(&ext_der).map_err(|err| {
-                    anyhow::anyhow!("CSR has an extension that cannot be parsed: {err}")
-                })?;
-            debug!("Extension OID: {}", ext.oid);
-            debug!("  Critical: {}", ext.critical);
-            // RFC 5280 allows each extension only once.
-            anyhow::ensure!(
-                seen_oids.insert(ext.oid.as_bytes().to_vec()),
-                "CSR has the extension {} more than once",
-                oid_to_string(&ext.oid)
-            );
-            let copy = match ext.parsed_extension() {
-                ParsedExtension::SubjectAlternativeName(san) => copy_san(
-                    san,
-                    ext.critical,
-                    &cert_builder.x509v3_context(Some(ca_cert), None),
-                )?,
-                ParsedExtension::KeyUsage(ku) => {
-                    requested.key_usage = true;
-                    requested.key_cert_sign = ku.key_cert_sign();
-                    requested.crl_sign = ku.crl_sign();
-                    copy_key_usage(ku, ext.critical)?
-                }
-                ParsedExtension::BasicConstraints(bc) => {
-                    requested.basic_constraints = true;
-                    requested.ca = bc.ca;
-                    copy_basic_constraints(bc, ext.critical)?
-                }
-                ParsedExtension::ExtendedKeyUsage(eku) => {
-                    requested.extended_key_usage = true;
-                    copy_extended_key_usage(eku, ext.critical)?
-                }
-                ParsedExtension::ParseError { error } => {
-                    anyhow::bail!(
-                        "CSR has an extension {} that cannot be parsed: {error}",
-                        oid_to_string(&ext.oid)
-                    );
-                }
-                _ => {
-                    anyhow::ensure!(
-                        !ext.critical,
-                        "CSR has a critical extension {} that is not supported",
-                        oid_to_string(&ext.oid)
-                    );
-                    debug!("ignore extension: {}", oid_to_string(&ext.oid));
-                    continue;
-                }
-            };
-            cert_builder.append_extension(copy)?;
-        }
-
-        anyhow::ensure!(
-            ca_rights == CaRights::Allow
-                || !(requested.ca || requested.key_cert_sign || requested.crl_sign),
-            "CSR requests CA rights (CA:TRUE, keyCertSign or cRLSign), but the caller does not allow them"
-        );
-        // The defaults do not fit a CA: without keyCertSign it cannot sign, and
-        // its extended key usage also limits the certificates below it.
-        if requested.ca {
-            return Ok(());
-        }
-        // RFC 5280 allows keyCertSign only together with CA:TRUE.
-        anyhow::ensure!(
-            !requested.key_cert_sign,
-            "CSR requests the key usage keyCertSign without the basic constraint CA:TRUE"
-        );
-        append_defaults(cert_builder, &requested)
-    }
-
-    /// Without a CSR, the certificate has the subject `cn` and never gets CA
-    /// rights, also with `CaRights::Allow`. A subject that equals the subject
-    /// of a CA certificate in the chain is an error, and so is an RSA
-    /// `pub_key` with less than 2048 bits or another key with less than 128
-    /// security bits.
+    /// It is an error if the subject equals the subject of a CA certificate in
+    /// the chain, or if the key is an RSA key with less than 2048 bits or
+    /// another key with less than 128 security bits.
     ///
     /// Two subjects are equal if OpenSSL's name compare says so, or if they
     /// have the same attribute types in the same order and the values are
@@ -482,13 +493,54 @@ impl Crypto {
     ///   Latin `a`, are different.
     /// - A T61String is decoded as Latin-1, as OpenSSL does. A verifier that
     ///   decodes it as UTF-8 can get another value.
-    pub fn create_cert(
+    pub fn create_cert_from_csr(
         &self,
-        pub_key: &openssl::pkey::PKey<openssl::pkey::Public>,
-        cn: &str,
-        csr: &Option<openssl::x509::X509Req>,
+        csr: &openssl::x509::X509ReqRef,
         days: u32,
         ca_rights: CaRights,
+    ) -> Result<openssl::x509::X509> {
+        let requests = extension_request_values(&csr.to_der()?).context("CSR is not valid DER")?;
+        anyhow::ensure!(
+            !requests.contains(&0),
+            "CSR has an extension request without a value"
+        );
+        anyhow::ensure!(
+            requests.iter().sum::<usize>() <= 1,
+            "CSR has more than one extension request"
+        );
+        let extensions = csr
+            .extensions()
+            .context("CSR has extensions that cannot be parsed")?;
+        self.build_cert(&*csr.public_key()?, csr.subject_name(), days, |builder| {
+            copy_extensions(&extensions, builder, self.ca_cert()?, ca_rights)
+        })
+    }
+
+    /// Signs `pub_key` with the subject `C=DE, ST=BY, O=conplement AG, CN=<cn>`
+    /// and the default extensions of a device certificate. The checks of the
+    /// subject and the key are those of [`Self::create_cert_from_csr`].
+    pub fn create_cert_for_cn(
+        &self,
+        pub_key: &openssl::pkey::PKeyRef<openssl::pkey::Public>,
+        cn: &str,
+        days: u32,
+    ) -> Result<openssl::x509::X509> {
+        let mut subject_name = openssl::x509::X509NameBuilder::new()?;
+        subject_name.append_entry_by_text("C", "DE")?;
+        subject_name.append_entry_by_text("ST", "BY")?;
+        subject_name.append_entry_by_text("O", "conplement AG")?;
+        subject_name.append_entry_by_text("CN", cn)?;
+        self.build_cert(pub_key, &subject_name.build(), days, |builder| {
+            append_defaults(builder, &Requested::default())
+        })
+    }
+
+    fn build_cert(
+        &self,
+        pub_key: &openssl::pkey::PKeyRef<openssl::pkey::Public>,
+        subject_name: &openssl::x509::X509NameRef,
+        days: u32,
+        add_extensions: impl FnOnce(&mut openssl::x509::X509Builder) -> Result<()>,
     ) -> Result<openssl::x509::X509> {
         check_key_size(pub_key)?;
         // RFC 5280: the serial number must be positive and have at most 20 bytes. DER needs one bit for the sign.
@@ -498,17 +550,6 @@ impl Crypto {
         let not_before = openssl::asn1::Asn1Time::days_from_now(0)?;
         let not_after = openssl::asn1::Asn1Time::days_from_now(days)?;
 
-        let subject_name = match csr {
-            Some(csr) => csr.subject_name(),
-            None => {
-                let mut subject_name = openssl::x509::X509NameBuilder::new()?;
-                subject_name.append_entry_by_text("C", "DE")?;
-                subject_name.append_entry_by_text("ST", "BY")?;
-                subject_name.append_entry_by_text("O", "conplement AG")?;
-                subject_name.append_entry_by_text("CN", cn)?;
-                &subject_name.build()
-            }
-        };
         // A certificate with the subject of a CA can stand in for that CA:
         // verifiers take it as self-issued, which pathlen does not count,
         // and can take it as the issuer of a chain or a CRL.
@@ -531,27 +572,7 @@ impl Crypto {
         let issuer = ca_cert.subject_name();
         cert_builder.set_issuer_name(issuer)?;
 
-        match csr {
-            Some(csr) => {
-                let requests =
-                    extension_request_values(&csr.to_der()?).context("CSR is not valid DER")?;
-                anyhow::ensure!(
-                    !requests.contains(&0),
-                    "CSR has an extension request without a value"
-                );
-                anyhow::ensure!(
-                    requests.iter().sum::<usize>() <= 1,
-                    "CSR has more than one extension request"
-                );
-                let extensions = csr
-                    .extensions()
-                    .context("CSR has extensions that cannot be parsed")?;
-                self.copy_extensions(&extensions, &mut cert_builder, ca_cert, ca_rights)?;
-            }
-            None => {
-                self.default_extensions(&mut cert_builder)?;
-            }
-        }
+        add_extensions(&mut cert_builder)?;
 
         let ski = openssl::x509::extension::SubjectKeyIdentifier::new()
             .build(&cert_builder.x509v3_context(Some(ca_cert), None))?;
@@ -822,13 +843,7 @@ mod tests {
         let csr = super::Crypto::create_csr_from_key_and_cert_raw(&key, &cert).unwrap();
         let csr = openssl::x509::X509Req::from_pem(&csr).unwrap();
         crypto
-            .create_cert(
-                &csr.public_key().unwrap(),
-                "",
-                &Some(csr),
-                1,
-                super::CaRights::Deny,
-            )
+            .create_cert_from_csr(&csr, 1, super::CaRights::Deny)
             .unwrap();
     }
 
@@ -840,7 +855,7 @@ mod tests {
         let crypto = super::Crypto::new(&private_key_pem, &cert_pem).unwrap();
         let csr =
             super::Crypto::create_csr_from_key_and_cert_raw(&private_key_pem, &cert_pem).unwrap();
-        let cert = crypto.ca_cert_stack.first().unwrap();
+        let cert = crypto.ca_cert_stack().first().unwrap();
         let csr = openssl::x509::X509Req::from_pem(&csr).unwrap();
         let csr_subject = csr.subject_name().to_der().unwrap();
         let cert_subject = cert.subject_name().to_der().unwrap();
@@ -864,25 +879,10 @@ mod tests {
             .with_context(|| "couldn't read in certificate sign request as pem")
             .unwrap();
 
-        let pub_key = pkcs10
-            .public_key()
-            .with_context(|| "couldn't extract public key from certificate signing request")
-            .unwrap();
-
         debug!("pkcs10 subject_name: {:?}", pkcs10.subject_name());
-        let cname = pkcs10
-            .subject_name()
-            .entries_by_nid(openssl::nid::Nid::COMMONNAME)
-            .next()
-            .with_context(|| "failed to get common name from csr")
-            .unwrap()
-            .data()
-            .to_string()
-            .with_context(|| "couldn't convert csr cname to string")
-            .unwrap();
 
         let cert = crypto
-            .create_cert(&pub_key, &cname, &Some(pkcs10), 1, crate::CaRights::Allow)
+            .create_cert_from_csr(&pkcs10, 1, crate::CaRights::Allow)
             .unwrap();
         let response = String::from_utf8(cert.to_text().unwrap()).unwrap();
 
@@ -958,7 +958,7 @@ mod tests {
         csr: openssl::x509::X509Req,
         ca_rights: crate::CaRights,
     ) -> anyhow::Result<openssl::x509::X509> {
-        ca.create_cert(&csr.public_key().unwrap(), "", &Some(csr), 1, ca_rights)
+        ca.create_cert_from_csr(&csr, 1, ca_rights)
     }
 
     fn cert_text(cert: &openssl::x509::X509) -> String {
@@ -1609,7 +1609,7 @@ mod tests {
     #[test]
     fn rejects_subject_of_ca() {
         let ca = test_ca();
-        let root_subject = ca.ca_cert_stack[0].subject_name().to_owned().unwrap();
+        let root_subject = ca.ca_cert_stack()[0].subject_name().to_owned().unwrap();
         let variant = name(&[
             ("C", "de"),
             ("ST", "BAVARIA"),
@@ -1635,7 +1635,7 @@ mod tests {
         let mut ca_cert = std::fs::read("test-data/intermediate-ca.crt").unwrap();
         ca_cert.extend(std::fs::read("test-data/root-ca.crt").unwrap());
         let ca = crate::Crypto::new(&ca_key, &ca_cert).unwrap();
-        let root_subject = ca.ca_cert_stack[1].subject_name();
+        let root_subject = ca.ca_cert_stack()[1].subject_name();
         let csr = csr_with_subject(root_subject, vec![]);
 
         assert_rejected_subject(try_sign_csr(&ca, csr, crate::CaRights::Deny));
@@ -1654,16 +1654,8 @@ mod tests {
         let ca = crate::Crypto::new(&key.private_key_to_pem().unwrap(), &ca_cert).unwrap();
         let pub_key = csr_with(vec![]).public_key().unwrap();
 
-        assert_rejected_subject(ca.create_cert(
-            &pub_key,
-            "Edge CA",
-            &None,
-            1,
-            crate::CaRights::Deny,
-        ));
-        assert!(ca
-            .create_cert(&pub_key, "Device", &None, 1, crate::CaRights::Deny)
-            .is_ok());
+        assert_rejected_subject(ca.create_cert_for_cn(&pub_key, "Edge CA", 1));
+        assert!(ca.create_cert_for_cn(&pub_key, "Device", 1).is_ok());
     }
 
     #[test]
@@ -1676,13 +1668,7 @@ mod tests {
         ]));
         let pub_key = csr_with(vec![]).public_key().unwrap();
 
-        assert_rejected_subject(ca.create_cert(
-            &pub_key,
-            "Ｅｄｇｅ ＣＡ",
-            &None,
-            1,
-            crate::CaRights::Deny,
-        ));
+        assert_rejected_subject(ca.create_cert_for_cn(&pub_key, "Ｅｄｇｅ ＣＡ", 1));
     }
 
     fn ca_with_subject(subject: &openssl::x509::X509NameRef) -> crate::Crypto {
@@ -1882,13 +1868,7 @@ mod tests {
     fn try_sign_key(
         key: &openssl::pkey::PKey<openssl::pkey::Private>,
     ) -> anyhow::Result<openssl::x509::X509> {
-        test_ca().create_cert(
-            &public_key(key),
-            "TEST Device",
-            &None,
-            1,
-            crate::CaRights::Deny,
-        )
+        test_ca().create_cert_for_cn(&public_key(key), "TEST Device", 1)
     }
 
     fn key_error(key: &openssl::pkey::PKey<openssl::pkey::Private>) -> String {
@@ -1956,19 +1936,57 @@ mod tests {
     }
 
     #[test]
-    fn checks_the_given_key_and_not_the_key_of_the_csr() {
-        let err = test_ca()
-            .create_cert(
-                &public_key(&rsa_key(1024)),
-                "",
-                &Some(csr_with(vec![])),
-                1,
-                crate::CaRights::Deny,
-            )
-            .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "RSA key has 1024 bits, the minimum is 2048"
+    fn checks_the_key_of_the_csr() {
+        let key = rsa_key(1024);
+        let mut csr = openssl::x509::X509Req::builder().unwrap();
+        csr.set_pubkey(&key).unwrap();
+        csr.sign(&key, openssl::hash::MessageDigest::sha256())
+            .unwrap();
+        assert_err(
+            try_sign_csr(&test_ca(), csr.build(), crate::CaRights::Deny),
+            "RSA key has 1024 bits, the minimum is 2048",
         );
+    }
+
+    #[test]
+    fn rejects_ca_key_of_another_certificate() {
+        let ca_key = std::fs::read("test-data/root-ca.key").unwrap();
+        let ca_cert = std::fs::read("test-data/intermediate-ca.crt").unwrap();
+        assert_eq!(
+            ca_chain_error(&ca_cert),
+            "CA key does not match the first CA certificate"
+        );
+        assert!(
+            crate::Crypto::new(&ca_key, &std::fs::read("test-data/root-ca.crt").unwrap()).is_ok()
+        );
+    }
+
+    #[test]
+    fn skips_time_check() {
+        let mut ca = test_ca();
+        let mut builder = openssl::x509::X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder
+            .set_subject_name(&name(&[("CN", "Device")]))
+            .unwrap();
+        builder
+            .set_issuer_name(ca.ca_cert_stack()[0].subject_name())
+            .unwrap();
+        builder.set_pubkey(&public_key(&rsa_key(2048))).unwrap();
+        builder
+            .set_not_before(&openssl::asn1::Asn1Time::from_unix(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&openssl::asn1::Asn1Time::from_unix(1).unwrap())
+            .unwrap();
+        builder
+            .sign(ca.ca_key(), openssl::hash::MessageDigest::sha256())
+            .unwrap();
+        let expired = builder.build().to_pem().unwrap();
+
+        let err = ca.verify_cert(&expired).unwrap_err();
+        assert!(err.to_string().contains("expired"), "{err}");
+        ca.skip_time_check();
+        ca.verify_cert(&expired).unwrap();
     }
 }
