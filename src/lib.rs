@@ -482,7 +482,7 @@ impl Crypto {
         for ca_cert in &self.ca_cert_stack {
             anyhow::ensure!(
                 subject_name.try_cmp(ca_cert.subject_name())? != std::cmp::Ordering::Equal
-                    && !names_equal_after_normalization(subject_name, ca_cert.subject_name())?,
+                    && !names_equal_after_normalization(subject_name, ca_cert.subject_name()),
                 "subject is the subject of a CA certificate in the chain"
             );
         }
@@ -604,31 +604,31 @@ impl Crypto {
 fn names_equal_after_normalization(
     a: &openssl::x509::X509NameRef,
     b: &openssl::x509::X509NameRef,
-) -> Result<bool> {
-    if a.entries().count() != b.entries().count() {
-        return Ok(false);
-    }
-    for (a, b) in a.entries().zip(b.entries()) {
-        if a.object().to_owned().as_slice() != b.object().to_owned().as_slice()
-            || normalize(&a.data().to_string()?) != normalize(&b.data().to_string()?)
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+) -> bool {
+    a.entries().count() == b.entries().count()
+        && a.entries().zip(b.entries()).all(|(a, b)| {
+            a.object().to_owned().as_slice() == b.object().to_owned().as_slice()
+                // A value that is no string, e.g. a BIT STRING, does not
+                // convert; try_cmp already compares it byte by byte.
+                && match (a.data().to_string(), b.data().to_string()) {
+                    (Ok(a), Ok(b)) => normalize(&a) == normalize(&b),
+                    _ => false,
+                }
+        })
 }
 
-// Based on the string preparation of RFC 4518, with to_lowercase in place of
-// full case folding. NFKC also runs before to_lowercase because to_lowercase
-// does not change some compatibility letters, e.g. U+1D40E.
+// Based on the string preparation of RFC 4518. In place of full case folding,
+// each char is lowercased on its own and a final sigma becomes a sigma. NFKC
+// also runs before that because lowercase does not change some compatibility
+// letters, e.g. U+1D40E.
 fn normalize(value: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let value = value
         .chars()
         .filter(|c| !is_mapped_to_nothing(*c))
         .nfkc()
-        .collect::<String>()
-        .to_lowercase()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
         .nfkc()
         .collect::<String>();
     value.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -1645,6 +1645,34 @@ mod tests {
             let subject = name(&[("O", "conplement AG"), ("CN", cn)]);
             assert_rejected_subject(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])));
         }
+    }
+
+    #[test]
+    fn rejects_subject_of_ca_after_lowercase() {
+        for (ca_cn, cn) in [("ǰ CA", "J\u{30C} CA"), ("ΟΔΟΣ", "οδοσ"), ("οδος", "ΟΔΟΣ")]
+        {
+            let ca = ca_with_subject(&name(&[("CN", ca_cn)]));
+            let subject = name(&[("CN", cn)]);
+            assert_rejected_subject(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])));
+        }
+    }
+
+    #[test]
+    fn accepts_subject_with_value_that_is_no_string() {
+        let unique_id = |cn| {
+            let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+            name.append_entry_by_nid_with_type(
+                openssl::nid::Nid::X500UNIQUEIDENTIFIER,
+                "id",
+                openssl::asn1::Asn1Type::BIT_STRING,
+            )
+            .unwrap();
+            name.append_entry_by_text("CN", cn).unwrap();
+            name.build()
+        };
+        let ca = ca_with_subject(&unique_id("Edge CA"));
+        let subject = unique_id("Device");
+        assert!(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])).is_ok());
     }
 
     #[test]
