@@ -85,23 +85,30 @@ fn extension_request_values(csr: &[u8]) -> Result<Vec<usize>> {
     Ok(requests)
 }
 
-/// RSA needs 2048 bits, every other key type 128 security bits. OpenSSL
-/// rounds the security bits, so RSA keys a little smaller than 2048 bits also
-/// get 112 and a security bits limit cannot reject them.
+const MIN_RSA_BITS: u32 = 2048;
+const MIN_SECURITY_BITS: i32 = 128;
+
+/// OpenSSL rounds the security bits, so RSA keys a little smaller than 2048
+/// bits also get 112 and a security bits limit cannot reject them.
 fn check_key_size<T: openssl::pkey::HasPublic>(key: &openssl::pkey::PKeyRef<T>) -> Result<()> {
     match key.id() {
         openssl::pkey::Id::RSA | openssl::pkey::Id::RSA_PSS => anyhow::ensure!(
-            key.bits() >= 2048,
-            "RSA key has {} bits, the minimum is 2048",
+            key.bits() >= MIN_RSA_BITS,
+            "RSA key has {} bits, the minimum is {MIN_RSA_BITS}",
             key.bits()
         ),
         _ => {
             // OpenSSL 1.1 returns a negative value when it cannot tell the
             // security bits, and the openssl crate casts it to u32.
             let security_bits = key.security_bits() as i32;
+            if security_bits <= 0 {
+                // OpenSSL 3.2 and later also put an error on the queue, which
+                // would show up in the next unrelated error.
+                drop(openssl::error::ErrorStack::get());
+            }
             anyhow::ensure!(
-                security_bits >= 128,
-                "key has {security_bits} security bits, the minimum is 128"
+                security_bits >= MIN_SECURITY_BITS,
+                "key has {security_bits} security bits, the minimum is {MIN_SECURITY_BITS}"
             )
         }
     }
@@ -456,7 +463,9 @@ impl Crypto {
 
     /// Without a CSR, the certificate has the subject `cn` and never gets CA
     /// rights, also with `CaRights::Allow`. A subject that equals the subject
-    /// of a CA certificate in the chain is an error.
+    /// of a CA certificate in the chain is an error, and so is an RSA
+    /// `pub_key` with less than 2048 bits or another key with less than 128
+    /// security bits.
     ///
     /// Two subjects are equal if OpenSSL's name compare says so, or if they
     /// have the same attribute types in the same order and the values are
@@ -1851,14 +1860,33 @@ mod tests {
 
     #[test]
     fn rejects_small_ec_keys() {
+        for (curve, security_bits) in [
+            (openssl::nid::Nid::X9_62_PRIME192V1, 80),
+            (openssl::nid::Nid::SECP224R1, 112),
+        ] {
+            // Some OpenSSL builds, e.g. on Fedora and RHEL, leave out small curves.
+            let Ok(group) = openssl::ec::EcGroup::from_curve_name(curve) else {
+                eprintln!("skip {curve:?}: the curve is not available");
+                continue;
+            };
+            let key = openssl::ec::EcKey::generate(&group).unwrap();
+            assert_eq!(
+                key_error(&openssl::pkey::PKey::from_ec_key(key).unwrap()),
+                format!("key has {security_bits} security bits, the minimum is 128")
+            );
+        }
+    }
+
+    #[test]
+    fn clears_openssl_errors_of_key_with_unknown_security_bits() {
+        // OpenSSL gives a DSA key below 1024 bits no security bits.
+        let dsa = openssl::dsa::Dsa::generate(512).unwrap();
+        let key = openssl::pkey::PKey::from_dsa(dsa).unwrap();
         assert_eq!(
-            key_error(&ec_key(openssl::nid::Nid::X9_62_PRIME192V1)),
-            "key has 80 security bits, the minimum is 128"
+            key_error(&key),
+            "key has 0 security bits, the minimum is 128"
         );
-        assert_eq!(
-            key_error(&ec_key(openssl::nid::Nid::SECP224R1)),
-            "key has 112 security bits, the minimum is 128"
-        );
+        assert!(openssl::error::ErrorStack::get().errors().is_empty());
     }
 
     #[test]
