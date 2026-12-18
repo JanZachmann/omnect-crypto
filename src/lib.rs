@@ -481,7 +481,8 @@ impl Crypto {
         // and can take it as the issuer of a chain or a CRL.
         for ca_cert in &self.ca_cert_stack {
             anyhow::ensure!(
-                subject_name.try_cmp(ca_cert.subject_name())? != std::cmp::Ordering::Equal,
+                subject_name.try_cmp(ca_cert.subject_name())? != std::cmp::Ordering::Equal
+                    && !names_equal_after_normalization(subject_name, ca_cert.subject_name())?,
                 "subject is the subject of a CA certificate in the chain"
             );
         }
@@ -595,6 +596,32 @@ impl Crypto {
 
         Ok(csr_builder)
     }
+}
+
+// OpenSSL ignores only ASCII case and spaces in a name compare. A verifier
+// with Unicode matching also takes e.g. fullwidth letters, ligatures or
+// non-ASCII case as equal.
+fn names_equal_after_normalization(
+    a: &openssl::x509::X509NameRef,
+    b: &openssl::x509::X509NameRef,
+) -> Result<bool> {
+    if a.entries().count() != b.entries().count() {
+        return Ok(false);
+    }
+    for (a, b) in a.entries().zip(b.entries()) {
+        if a.object().to_owned().as_slice() != b.object().to_owned().as_slice()
+            || normalize(&a.data().to_string()?) != normalize(&b.data().to_string()?)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn normalize(value: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let value = value.nfkc().collect::<String>().to_lowercase();
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -1523,6 +1550,77 @@ mod tests {
         assert!(ca
             .create_cert(&pub_key, "Device", &None, 1, crate::CaRights::Deny)
             .is_ok());
+    }
+
+    #[test]
+    fn rejects_fullwidth_cn_that_gives_subject_of_ca() {
+        let ca = ca_with_subject(&name(&[
+            ("C", "DE"),
+            ("ST", "BY"),
+            ("O", "conplement AG"),
+            ("CN", "Edge CA"),
+        ]));
+        let pub_key = csr_with(vec![]).public_key().unwrap();
+
+        assert_rejected_subject(ca.create_cert(
+            &pub_key,
+            "Ｅｄｇｅ ＣＡ",
+            &None,
+            1,
+            crate::CaRights::Deny,
+        ));
+    }
+
+    fn ca_with_subject(subject: &openssl::x509::X509NameRef) -> crate::Crypto {
+        let key = openssl::rsa::Rsa::generate(2048).unwrap();
+        let ca_cert = self_signed_ca(&key, subject);
+        crate::Crypto::new(&key.private_key_to_pem().unwrap(), &ca_cert).unwrap()
+    }
+
+    fn try_sign_csr_by(
+        ca: &crate::Crypto,
+        csr: openssl::x509::X509Req,
+    ) -> anyhow::Result<openssl::x509::X509> {
+        ca.create_cert(
+            &csr.public_key().unwrap(),
+            "",
+            &Some(csr),
+            1,
+            crate::CaRights::Allow,
+        )
+    }
+
+    #[test]
+    fn rejects_subject_of_ca_after_unicode_normalization() {
+        let ca = ca_with_subject(&name(&[("O", "conplement AG"), ("CN", "Édge Office")]));
+        for cn in [
+            "Édge Ｏｆｆｉｃｅ",
+            "Édge Oﬃce",
+            "édge office",
+            "E\u{301}dge Office",
+            " Édge  Ｏｆｆｉｃｅ",
+        ] {
+            let subject = name(&[("O", "conplement AG"), ("CN", cn)]);
+            assert_rejected_subject(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])));
+        }
+    }
+
+    #[test]
+    fn accepts_non_ascii_subject_that_differs_from_ca() {
+        let ca = ca_with_subject(&name(&[("O", "conplement AG"), ("CN", "Édge Office")]));
+        for subject in [
+            name(&[("O", "conplement AG"), ("CN", "Èdge Office")]),
+            name(&[("O", "conplement AG"), ("CN", "Édge Office 2")]),
+            name(&[("CN", "Édge Office"), ("O", "conplement AG")]),
+            name(&[("OU", "conplement AG"), ("CN", "Édge Office")]),
+            name(&[("CN", "Édge Office")]),
+        ] {
+            let cert = try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])).unwrap();
+            assert_eq!(
+                cert.subject_name().to_der().unwrap(),
+                subject.to_der().unwrap()
+            );
+        }
     }
 
     #[test]
