@@ -84,6 +84,29 @@ fn extension_request_values(csr: &[u8]) -> Result<Vec<usize>> {
     Ok(requests)
 }
 
+/// RSA needs 2048 bits, every other key type 128 security bits. OpenSSL
+/// rounds the security bits, so RSA keys a little smaller than 2048 bits also
+/// get 112 and a security bits limit cannot reject them.
+fn check_key_size(key: &openssl::pkey::PKeyRef<openssl::pkey::Public>) -> Result<()> {
+    match key.id() {
+        openssl::pkey::Id::RSA | openssl::pkey::Id::RSA_PSS => anyhow::ensure!(
+            key.bits() >= 2048,
+            "RSA key has {} bits, the minimum is 2048",
+            key.bits()
+        ),
+        _ => {
+            // OpenSSL 1.1 returns a negative value when it cannot tell the
+            // security bits, and the openssl crate casts it to u32.
+            let security_bits = key.security_bits() as i32;
+            anyhow::ensure!(
+                security_bits >= 128,
+                "key has {security_bits} security bits, the minimum is 128"
+            )
+        }
+    }
+    Ok(())
+}
+
 fn default_basic_constraints() -> Result<openssl::x509::X509Extension, openssl::error::ErrorStack> {
     openssl::x509::extension::BasicConstraints::new()
         .critical()
@@ -433,6 +456,7 @@ impl Crypto {
         days: u32,
         ca_rights: CaRights,
     ) -> Result<openssl::x509::X509> {
+        check_key_size(pub_key)?;
         // RFC 5280: the serial number must be positive and have at most 20 bytes. DER needs one bit for the sign.
         let mut serial_number = openssl::bn::BigNum::new()?;
         serial_number.rand(159, openssl::bn::MsbOption::ONE, false)?;
@@ -1535,5 +1559,101 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.to_string(), "no CA certificate found");
+    }
+
+    fn public_key(
+        key: &openssl::pkey::PKey<openssl::pkey::Private>,
+    ) -> openssl::pkey::PKey<openssl::pkey::Public> {
+        openssl::pkey::PKey::public_key_from_der(&key.public_key_to_der().unwrap()).unwrap()
+    }
+
+    fn rsa_key(bits: u32) -> openssl::pkey::PKey<openssl::pkey::Private> {
+        openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(bits).unwrap()).unwrap()
+    }
+
+    fn rsa_pss_key(bits: u32) -> openssl::pkey::PKey<openssl::pkey::Private> {
+        let mut ctx = openssl::pkey_ctx::PkeyCtx::new_id(openssl::pkey::Id::RSA_PSS).unwrap();
+        ctx.keygen_init().unwrap();
+        ctx.set_rsa_keygen_bits(bits).unwrap();
+        ctx.keygen().unwrap()
+    }
+
+    fn ec_key(curve: openssl::nid::Nid) -> openssl::pkey::PKey<openssl::pkey::Private> {
+        let group = openssl::ec::EcGroup::from_curve_name(curve).unwrap();
+        openssl::pkey::PKey::from_ec_key(openssl::ec::EcKey::generate(&group).unwrap()).unwrap()
+    }
+
+    fn try_sign_key(
+        key: &openssl::pkey::PKey<openssl::pkey::Private>,
+    ) -> anyhow::Result<openssl::x509::X509> {
+        test_ca().create_cert(
+            &public_key(key),
+            "TEST Device",
+            &None,
+            1,
+            crate::CaRights::Deny,
+        )
+    }
+
+    fn key_error(key: &openssl::pkey::PKey<openssl::pkey::Private>) -> String {
+        try_sign_key(key).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn rejects_small_rsa_keys() {
+        assert_eq!(
+            key_error(&rsa_key(1024)),
+            "RSA key has 1024 bits, the minimum is 2048"
+        );
+        assert_eq!(
+            key_error(&rsa_key(2047)),
+            "RSA key has 2047 bits, the minimum is 2048"
+        );
+        assert_eq!(
+            key_error(&rsa_pss_key(2047)),
+            "RSA key has 2047 bits, the minimum is 2048"
+        );
+    }
+
+    #[test]
+    fn rejects_small_ec_keys() {
+        assert_eq!(
+            key_error(&ec_key(openssl::nid::Nid::X9_62_PRIME192V1)),
+            "key has 80 security bits, the minimum is 128"
+        );
+        assert_eq!(
+            key_error(&ec_key(openssl::nid::Nid::SECP224R1)),
+            "key has 112 security bits, the minimum is 128"
+        );
+    }
+
+    #[test]
+    fn accepts_keys_with_the_minimum_size() {
+        for key in [
+            rsa_key(2048),
+            rsa_pss_key(2048),
+            ec_key(openssl::nid::Nid::X9_62_PRIME256V1),
+            openssl::pkey::PKey::generate_ed25519().unwrap(),
+        ] {
+            let cert = try_sign_key(&key).unwrap();
+            assert!(cert.public_key().unwrap().public_eq(&key));
+        }
+    }
+
+    #[test]
+    fn checks_the_given_key_and_not_the_key_of_the_csr() {
+        let err = test_ca()
+            .create_cert(
+                &public_key(&rsa_key(1024)),
+                "",
+                &Some(csr_with(vec![])),
+                1,
+                crate::CaRights::Deny,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "RSA key has 1024 bits, the minimum is 2048"
+        );
     }
 }
