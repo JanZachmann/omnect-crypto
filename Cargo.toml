@@ -16,6 +16,7 @@ anyhow = "1"
 byteorder = "1.5"
 log = "0.4"
 openssl = "0.10.81"
+unicode-normalization = { version = "0.1", default-features = false }
 x509-parser = "0.18"
 
 [dev-dependencies]

@@ -486,7 +486,8 @@ impl Crypto {
         // and can take it as the issuer of a chain or a CRL.
         for ca_cert in &self.ca_cert_stack {
             anyhow::ensure!(
-                subject_name.try_cmp(ca_cert.subject_name())? != std::cmp::Ordering::Equal,
+                subject_name.try_cmp(ca_cert.subject_name())? != std::cmp::Ordering::Equal
+                    && !names_equal_after_normalization(subject_name, ca_cert.subject_name()),
                 "subject is the subject of a CA certificate in the chain"
             );
         }
@@ -600,6 +601,73 @@ impl Crypto {
 
         Ok(csr_builder)
     }
+}
+
+// OpenSSL ignores only ASCII case and spaces in a name compare. A verifier
+// with Unicode matching also takes e.g. fullwidth letters, ligatures or
+// non-ASCII case as equal.
+fn names_equal_after_normalization(
+    a: &openssl::x509::X509NameRef,
+    b: &openssl::x509::X509NameRef,
+) -> bool {
+    a.entries().count() == b.entries().count()
+        && a.entries().zip(b.entries()).all(|(a, b)| {
+            a.object().to_owned().as_slice() == b.object().to_owned().as_slice()
+                // A value that is no string, e.g. a BIT STRING, does not
+                // convert to UTF-8.
+                && match (a.data().to_string(), b.data().to_string()) {
+                    (Ok(a), Ok(b)) => normalize(&a) == normalize(&b),
+                    (Err(_), Err(_)) => a.data().as_slice() == b.data().as_slice(),
+                    _ => false,
+                }
+        })
+}
+
+// Based on the string preparation of RFC 4518. In place of full case folding,
+// each char is lowercased on its own and a final sigma becomes a sigma. NFKC
+// also runs before that because lowercase does not change some compatibility
+// letters, e.g. U+1D40E.
+fn normalize(value: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let value = value
+        .chars()
+        .filter(|c| !is_mapped_to_nothing(*c))
+        .nfkc()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .nfkc()
+        .collect::<String>();
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// RFC 4518, section 2.2
+fn is_mapped_to_nothing(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{1806}'
+            | '\u{034F}'
+            | '\u{180B}'..='\u{180D}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FFFC}'
+            | '\u{200B}'
+            | '\u{0000}'..='\u{0008}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{007F}'..='\u{0084}'
+            | '\u{0086}'..='\u{009F}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{180E}'
+            | '\u{200C}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2063}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 #[cfg(test)]
@@ -1528,6 +1596,109 @@ mod tests {
         assert!(ca
             .create_cert(&pub_key, "Device", &None, 1, crate::CaRights::Deny)
             .is_ok());
+    }
+
+    #[test]
+    fn rejects_fullwidth_cn_that_gives_subject_of_ca() {
+        let ca = ca_with_subject(&name(&[
+            ("C", "DE"),
+            ("ST", "BY"),
+            ("O", "conplement AG"),
+            ("CN", "Edge CA"),
+        ]));
+        let pub_key = csr_with(vec![]).public_key().unwrap();
+
+        assert_rejected_subject(ca.create_cert(
+            &pub_key,
+            "Ｅｄｇｅ ＣＡ",
+            &None,
+            1,
+            crate::CaRights::Deny,
+        ));
+    }
+
+    fn ca_with_subject(subject: &openssl::x509::X509NameRef) -> crate::Crypto {
+        let key = openssl::rsa::Rsa::generate(2048).unwrap();
+        let ca_cert = self_signed_ca(&key, subject);
+        crate::Crypto::new(&key.private_key_to_pem().unwrap(), &ca_cert).unwrap()
+    }
+
+    fn try_sign_csr_by(
+        ca: &crate::Crypto,
+        csr: openssl::x509::X509Req,
+    ) -> anyhow::Result<openssl::x509::X509> {
+        ca.create_cert(
+            &csr.public_key().unwrap(),
+            "",
+            &Some(csr),
+            1,
+            crate::CaRights::Allow,
+        )
+    }
+
+    #[test]
+    fn rejects_subject_of_ca_after_unicode_normalization() {
+        let ca = ca_with_subject(&name(&[("O", "conplement AG"), ("CN", "Édge Office")]));
+        for cn in [
+            "Édge Ｏｆｆｉｃｅ",
+            "Édge Oﬃce",
+            "édge office",
+            "E\u{301}dge Office",
+            " Édge  Ｏｆｆｉｃｅ",
+            "É\u{200B}dge Of\u{AD}fice\u{FEFF}",
+            "Édge 𝐎ffice",
+        ] {
+            let subject = name(&[("O", "conplement AG"), ("CN", cn)]);
+            assert_rejected_subject(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])));
+        }
+    }
+
+    #[test]
+    fn rejects_subject_of_ca_after_lowercase() {
+        for (ca_cn, cn) in [("ǰ CA", "J\u{30C} CA"), ("ΟΔΟΣ", "οδοσ"), ("οδος", "ΟΔΟΣ")]
+        {
+            let ca = ca_with_subject(&name(&[("CN", ca_cn)]));
+            let subject = name(&[("CN", cn)]);
+            assert_rejected_subject(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])));
+        }
+    }
+
+    #[test]
+    fn handles_value_that_is_no_string() {
+        let unique_id = |cn| {
+            let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+            name.append_entry_by_nid_with_type(
+                openssl::nid::Nid::X500UNIQUEIDENTIFIER,
+                "id",
+                openssl::asn1::Asn1Type::BIT_STRING,
+            )
+            .unwrap();
+            name.append_entry_by_text("CN", cn).unwrap();
+            name.build()
+        };
+        let ca = ca_with_subject(&unique_id("Edge CA"));
+        let subject = unique_id("Ｅｄｇｅ ＣＡ");
+        assert_rejected_subject(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])));
+        let subject = unique_id("Device");
+        assert!(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])).is_ok());
+    }
+
+    #[test]
+    fn accepts_non_ascii_subject_that_differs_from_ca() {
+        let ca = ca_with_subject(&name(&[("O", "conplement AG"), ("CN", "Édge Office")]));
+        for subject in [
+            name(&[("O", "conplement AG"), ("CN", "Èdge Office")]),
+            name(&[("O", "conplement AG"), ("CN", "Édge Office 2")]),
+            name(&[("CN", "Édge Office"), ("O", "conplement AG")]),
+            name(&[("OU", "conplement AG"), ("CN", "Édge Office")]),
+            name(&[("CN", "Édge Office")]),
+        ] {
+            let cert = try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])).unwrap();
+            assert_eq!(
+                cert.subject_name().to_der().unwrap(),
+                subject.to_der().unwrap()
+            );
+        }
     }
 
     #[test]
