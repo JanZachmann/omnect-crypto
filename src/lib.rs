@@ -618,10 +618,50 @@ fn names_equal_after_normalization(
     Ok(true)
 }
 
+// Based on the string preparation of RFC 4518, with to_lowercase in place of
+// full case folding. NFKC also runs before to_lowercase because to_lowercase
+// does not change some compatibility letters, e.g. U+1D40E.
 fn normalize(value: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    let value = value.nfkc().collect::<String>().to_lowercase();
+    let value = value
+        .chars()
+        .filter(|c| !is_mapped_to_nothing(*c))
+        .nfkc()
+        .collect::<String>()
+        .to_lowercase()
+        .nfkc()
+        .collect::<String>();
     value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// RFC 4518, section 2.2
+fn is_mapped_to_nothing(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{1806}'
+            | '\u{034F}'
+            | '\u{180B}'..='\u{180D}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FFFC}'
+            | '\u{200B}'
+            | '\u{0000}'..='\u{0008}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{007F}'..='\u{0084}'
+            | '\u{0086}'..='\u{009F}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{180E}'
+            | '\u{200C}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2063}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 #[cfg(test)]
@@ -1599,6 +1639,8 @@ mod tests {
             "édge office",
             "E\u{301}dge Office",
             " Édge  Ｏｆｆｉｃｅ",
+            "É\u{200B}dge Of\u{AD}fice\u{FEFF}",
+            "Édge 𝐎ffice",
         ] {
             let subject = name(&[("O", "conplement AG"), ("CN", cn)]);
             assert_rejected_subject(try_sign_csr_by(&ca, csr_with_subject(&subject, vec![])));
