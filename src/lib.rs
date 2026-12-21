@@ -454,18 +454,54 @@ impl Crypto {
 // verifier, e.g. the name of another device.
 fn check_subject_values(subject_name: &openssl::x509::X509NameRef) -> Result<(), Error> {
     for entry in subject_name.entries() {
-        // OpenSSL does not parse a name with a string value that does not
-        // convert to UTF-8, so an error here means a value that is no string.
-        let Ok(value) = entry.data().to_string() else {
-            continue;
-        };
-        ensure_input!(
-            !value.chars().any(char::is_control),
-            "subject {} has a control character: {value:?}",
-            entry.object()
-        );
+        match entry.data().to_string() {
+            Ok(value) => ensure_input!(
+                !value.chars().any(char::is_control),
+                "subject {} has a control character: {value:?}",
+                entry.object()
+            ),
+            // A value that is no string, e.g. a BIT STRING, does not convert
+            // to UTF-8.
+            Err(_) => ensure_input!(
+                !is_string_value(entry),
+                "subject {} is not a valid string",
+                entry.object()
+            ),
+        }
     }
     Ok(())
+}
+
+// OpenSSL does not parse a name with a string value that does not convert to
+// UTF-8. The check does not rely on that, so a value whose type cannot be read
+// counts as a string.
+fn is_string_value(entry: &openssl::x509::X509NameEntryRef) -> bool {
+    use x509_parser::asn1_rs::Tag;
+    use x509_parser::prelude::FromDer;
+    let tag = || {
+        let mut name = openssl::x509::X509NameBuilder::new().ok()?;
+        name.append_entry(entry).ok()?;
+        let der = name.build().to_der().ok()?;
+        let (_, name) = x509_parser::x509::X509Name::from_der(&der).ok()?;
+        let tag = name.iter_attributes().next()?.attr_value().tag();
+        Some(tag)
+    };
+    tag().is_none_or(|tag| {
+        matches!(
+            tag,
+            Tag::Utf8String
+                | Tag::NumericString
+                | Tag::PrintableString
+                | Tag::T61String
+                | Tag::VideotexString
+                | Tag::Ia5String
+                | Tag::GraphicString
+                | Tag::VisibleString
+                | Tag::GeneralString
+                | Tag::UniversalString
+                | Tag::BmpString
+        )
+    })
 }
 
 // OpenSSL ignores only ASCII case and spaces in a name compare. A verifier
@@ -2137,6 +2173,29 @@ mod tests {
             try_sign_csr(&test_ca(), csr, crate::CaRights::Deny),
             "dev1\u{85}",
         );
+    }
+
+    #[test]
+    fn tells_string_values_from_other_values() {
+        let mut subject = openssl::x509::X509NameBuilder::new().unwrap();
+        subject
+            .append_entry_by_nid_with_type(
+                openssl::nid::Nid::X500UNIQUEIDENTIFIER,
+                "id",
+                openssl::asn1::Asn1Type::BIT_STRING,
+            )
+            .unwrap();
+        subject.append_entry_by_text("CN", "dev1").unwrap();
+        subject
+            .append_entry_by_nid_with_type(
+                openssl::nid::Nid::ORGANIZATIONNAME,
+                "\0d",
+                openssl::asn1::Asn1Type::BMPSTRING,
+            )
+            .unwrap();
+        let subject = subject.build();
+        let is_string: Vec<bool> = subject.entries().map(crate::is_string_value).collect();
+        assert_eq!(is_string, [false, true, true]);
     }
 
     // A value that does not convert to UTF-8 cannot hide a control character
