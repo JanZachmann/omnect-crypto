@@ -457,19 +457,30 @@ fn check_subject_values(subject_name: &openssl::x509::X509NameRef) -> Result<(),
         match entry.data().to_string() {
             Ok(value) => ensure_input!(
                 !value.chars().any(char::is_control),
-                "subject {} has a control character: {value:?}",
-                entry.object()
+                "subject {} has a control character",
+                attribute_name(entry.object())
             ),
             // A value that is no string, e.g. a BIT STRING, does not convert
             // to UTF-8.
             Err(_) => ensure_input!(
                 !is_string_value(entry),
                 "subject {} is not a valid string",
-                entry.object()
+                attribute_name(entry.object())
             ),
         }
     }
     Ok(())
+}
+
+// The OID comes from the CSR, so it is formatted here: the `Display` of
+// `Asn1ObjectRef` can cut a long OID and keep the NUL that ends its C string.
+fn attribute_name(object: &openssl::asn1::Asn1ObjectRef) -> String {
+    match object.nid().short_name() {
+        Ok(name) if object.nid() != openssl::nid::Nid::UNDEF => name.to_string(),
+        _ => csr::oid_to_string(&x509_parser::asn1_rs::Oid::new(
+            object.to_owned().as_slice().into(),
+        )),
+    }
 }
 
 // OpenSSL does not parse a name with a string value that does not convert to
@@ -2123,19 +2134,16 @@ mod tests {
             .unwrap();
     }
 
-    fn assert_control_character(result: Result<openssl::x509::X509, crate::Error>, value: &str) {
+    fn assert_control_character(result: Result<openssl::x509::X509, crate::Error>) {
         let err = invalid_input(result);
-        assert_eq!(
-            err.to_string(),
-            format!("subject commonName has a control character: {value:?}")
-        );
+        assert_eq!(err.to_string(), "subject CN has a control character");
     }
 
     #[test]
     fn rejects_cn_with_control_character() {
         let pub_key = public_key(&rsa_key(2048));
         for cn in ["dev1\0x", "dev1\nx", "\tdev1", "dev1\u{7F}", "dev1\u{85}x"] {
-            assert_control_character(test_ca().create_cert_for_cn(&pub_key, cn, 1), cn);
+            assert_control_character(test_ca().create_cert_for_cn(&pub_key, cn, 1));
         }
         test_ca().create_cert_for_cn(&pub_key, "Édge 1", 1).unwrap();
     }
@@ -2143,36 +2151,46 @@ mod tests {
     #[test]
     fn rejects_csr_subject_with_control_character() {
         use openssl::asn1::Asn1Type;
-        for (value, ty, expected) in [
-            ("dev1\0x", Asn1Type::UTF8STRING, "dev1\0x"),
-            ("dev1\0x", Asn1Type::PRINTABLESTRING, "dev1\0x"),
+        for (value, ty) in [
+            ("dev1\0x", Asn1Type::UTF8STRING),
+            ("dev1\0x", Asn1Type::PRINTABLESTRING),
             // UTF-16BE of "d\0"
-            ("\0d\0\0", Asn1Type::BMPSTRING, "d\0"),
+            ("\0d\0\0", Asn1Type::BMPSTRING),
         ] {
             let mut subject = openssl::x509::X509NameBuilder::new().unwrap();
             subject
                 .append_entry_by_nid_with_type(openssl::nid::Nid::COMMONNAME, value, ty)
                 .unwrap();
             let csr = csr_with_subject(&subject.build(), vec![]);
-            assert_control_character(
-                try_sign_csr(&test_ca(), csr, crate::CaRights::Deny),
-                expected,
-            );
+            assert_control_character(try_sign_csr(&test_ca(), csr, crate::CaRights::Deny));
         }
     }
 
     fn subject_with_cn(tag: u8, value: &[u8]) -> Vec<u8> {
-        let cn = der(0x30, &[&der(0x06, &[b"\x55\x04\x03"]), &der(tag, &[value])]);
-        der(0x30, &[&der(0x31, &[&cn])])
+        subject_with(b"\x55\x04\x03", tag, value)
+    }
+
+    fn subject_with(oid: &[u8], tag: u8, value: &[u8]) -> Vec<u8> {
+        let entry = der(0x30, &[&der(0x06, &[oid]), &der(tag, &[value])]);
+        der(0x30, &[&der(0x31, &[&entry])])
+    }
+
+    #[test]
+    fn names_unknown_attribute_by_oid() {
+        // 1.3.10 followed by 37 times .1: its dotted text has 80 characters.
+        let oid = [b"\x2b\x0a".as_slice(), &[1; 37]].concat();
+        let csr = encode_csr(&subject_with(&oid, 0x0c, b"a\x01"), b"\xa0\x00");
+        let err = invalid_input(try_sign_csr(&test_ca(), csr, crate::CaRights::Deny));
+        assert_eq!(
+            err.to_string(),
+            format!("subject 1.3.10{} has a control character", ".1".repeat(37))
+        );
     }
 
     #[test]
     fn rejects_t61_cn_with_c1_control() {
         let csr = encode_csr(&subject_with_cn(0x14, b"dev1\x85"), b"\xa0\x00");
-        assert_control_character(
-            try_sign_csr(&test_ca(), csr, crate::CaRights::Deny),
-            "dev1\u{85}",
-        );
+        assert_control_character(try_sign_csr(&test_ca(), csr, crate::CaRights::Deny));
     }
 
     #[test]
