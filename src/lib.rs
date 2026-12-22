@@ -185,10 +185,11 @@ impl Crypto {
     /// Signs the key of `csr` with the subject and the supported extensions of
     /// `csr`. The signature of `csr` is not checked.
     ///
-    /// It is an error if a string value of the subject has a control character
-    /// (Unicode category Cc, e.g. NUL, LF or U+0085), if the subject equals the
-    /// subject of a CA certificate in the chain, or if the key is an RSA key
-    /// with less than 2048 bits or another key with less than 128 security
+    /// It is an error if a subject value has a control character (Unicode
+    /// category Cc, e.g. NUL, LF or U+0085), or is no string and its attribute
+    /// is not x500UniqueIdentifier. It is also an error if the subject equals
+    /// the subject of a CA certificate in the chain, or if the key is an RSA
+    /// key with less than 2048 bits or another key with less than 128 security
     /// bits, or a key that cannot be encoded, e.g. an EC key at the point at
     /// infinity.
     ///
@@ -460,11 +461,12 @@ fn check_subject_values(subject_name: &openssl::x509::X509NameRef) -> Result<(),
                 "subject {} has a control character",
                 attribute_name(entry.object())
             ),
-            // A value that is no string, e.g. a BIT STRING, does not convert
-            // to UTF-8.
+            // A value that is no string does not convert to UTF-8. A reader
+            // that copies its bytes still takes them as text, so only the
+            // attribute that is a BIT STRING by definition can have one.
             Err(_) => ensure_input!(
-                !is_string_value(entry),
-                "subject {} is not a valid string",
+                entry.object().nid() == openssl::nid::Nid::X500UNIQUEIDENTIFIER,
+                "subject {} is not a string",
                 attribute_name(entry.object())
             ),
         }
@@ -481,38 +483,6 @@ fn attribute_name(object: &openssl::asn1::Asn1ObjectRef) -> String {
             object.to_owned().as_slice().into(),
         )),
     }
-}
-
-// OpenSSL does not parse a name with a string value that does not convert to
-// UTF-8. The check does not rely on that, so a value whose type cannot be read
-// counts as a string.
-fn is_string_value(entry: &openssl::x509::X509NameEntryRef) -> bool {
-    use x509_parser::asn1_rs::Tag;
-    use x509_parser::prelude::FromDer;
-    let tag = || {
-        let mut name = openssl::x509::X509NameBuilder::new().ok()?;
-        name.append_entry(entry).ok()?;
-        let der = name.build().to_der().ok()?;
-        let (_, name) = x509_parser::x509::X509Name::from_der(&der).ok()?;
-        let tag = name.iter_attributes().next()?.attr_value().tag();
-        Some(tag)
-    };
-    tag().is_none_or(|tag| {
-        matches!(
-            tag,
-            Tag::Utf8String
-                | Tag::NumericString
-                | Tag::PrintableString
-                | Tag::T61String
-                | Tag::VideotexString
-                | Tag::Ia5String
-                | Tag::GraphicString
-                | Tag::VisibleString
-                | Tag::GeneralString
-                | Tag::UniversalString
-                | Tag::BmpString
-        )
-    })
 }
 
 // OpenSSL ignores only ASCII case and spaces in a name compare. A verifier
@@ -1489,14 +1459,11 @@ mod tests {
         public_key: &[u8],
         attributes: &[u8],
     ) -> openssl::x509::X509Req {
-        openssl::x509::X509Req::from_der(&csr_der(subject, public_key, attributes)).unwrap()
-    }
-
-    fn csr_der(subject: &[u8], public_key: &[u8], attributes: &[u8]) -> Vec<u8> {
         let version = b"\x02\x01\x00";
         let info = der(0x30, &[version, subject, public_key, attributes]);
         let sha256_with_rsa = b"\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00";
-        der(0x30, &[&info, sha256_with_rsa, b"\x03\x02\x00\x00"])
+        let csr = der(0x30, &[&info, sha256_with_rsa, b"\x03\x02\x00\x00"]);
+        openssl::x509::X509Req::from_der(&csr).unwrap()
     }
 
     fn name(entries: &[(&str, &str)]) -> openssl::x509::X509Name {
@@ -2188,54 +2155,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_cn_that_is_no_string() {
+        for (tag, value) in [
+            (0x03, b"\x00dev2\x00x".as_slice()),
+            (0x03, b"\x00dev2"),
+            (0x07, b"dev2"),
+            (0x1d, b"dev2"),
+        ] {
+            let csr = encode_csr(&subject_with_cn(tag, value), b"\xa0\x00");
+            let err = invalid_input(try_sign_csr(&test_ca(), csr, crate::CaRights::Deny));
+            assert_eq!(
+                err.to_string(),
+                "subject CN is not a string",
+                "tag {tag:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_t61_cn_with_c1_control() {
         let csr = encode_csr(&subject_with_cn(0x14, b"dev1\x85"), b"\xa0\x00");
         assert_control_character(try_sign_csr(&test_ca(), csr, crate::CaRights::Deny));
-    }
-
-    #[test]
-    fn tells_string_values_from_other_values() {
-        let mut subject = openssl::x509::X509NameBuilder::new().unwrap();
-        subject
-            .append_entry_by_nid_with_type(
-                openssl::nid::Nid::X500UNIQUEIDENTIFIER,
-                "id",
-                openssl::asn1::Asn1Type::BIT_STRING,
-            )
-            .unwrap();
-        subject.append_entry_by_text("CN", "dev1").unwrap();
-        subject
-            .append_entry_by_nid_with_type(
-                openssl::nid::Nid::ORGANIZATIONNAME,
-                "\0d",
-                openssl::asn1::Asn1Type::BMPSTRING,
-            )
-            .unwrap();
-        let subject = subject.build();
-        let is_string: Vec<bool> = subject.entries().map(crate::is_string_value).collect();
-        assert_eq!(is_string, [false, true, true]);
-    }
-
-    // A value that does not convert to UTF-8 cannot hide a control character
-    // from the check, because OpenSSL does not parse such a CSR.
-    #[test]
-    fn csr_with_string_value_that_does_not_convert_does_not_parse() {
-        for (tag, value) in [
-            (0x0c, b"dev1\xff".as_slice()),
-            (0x1e, b"\xd8\x00"),
-            (0x1e, b"\x00d\x00"),
-            (0x1c, b"\x00\x11\x00\x00"),
-        ] {
-            let csr = csr_der(
-                &subject_with_cn(tag, value),
-                &test_key().public_key_to_der().unwrap(),
-                b"\xa0\x00",
-            );
-            assert!(
-                openssl::x509::X509Req::from_der(&csr).is_err(),
-                "tag {tag:#x} value {value:?}"
-            );
-        }
     }
 
     #[test]
